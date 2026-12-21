@@ -61,3 +61,18 @@ jobs:
       - name: "Broken on purpose: a planner that removes nothing"
         if: always() && steps.width.outcome == 'success'
         run: bash .github/broken.sh keep-everything 3 returns-clause-useful
+      - name: "Broken on purpose: a false lemma that no goal uses"
+        if: always() && steps.width.outcome == 'success'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bogus"
+          cp -r planner/lastcopy "$RUNNER_TEMP/bogus/lastcopy"
+          printf '\npub bogus : Safe copies [ Remove, Remove ]\nbogus = grind\n' >> "$RUNNER_TEMP/bogus/lastcopy/proofs/Sanity.antt"
+          if rattle-run --proved --build-only "$RUNNER_TEMP/bogus/lastcopy" > bogus.log 2>&1; then
+            echo "A FALSE LEMMA WAS ACCEPTED"; exit 1
+          fi
+          cat bogus.log
+          grep -q 'proofs/Sanity.antt' bogus.log
+          grep -qx 'found 1 error' bogus.log
+      - name: No hole, axiom or unproved mark in the planner
+        run: |
+          ! grep -rnE '\b(axiom|unproved|postulate)\b|(^|[ (])\?[a-z_]*|by_hand|unsafe|extern' planner/lastcopy --include='*.antt' --include='*.rt'

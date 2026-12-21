@@ -29,6 +29,43 @@
 -        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
 -    subst (λ it. OneKept entries it) (inside is)
 -      (is_useful entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)
+--- a/lastcopy/proofs/Impossible.antt
++++ b1/lastcopy/proofs/Impossible.antt
+@@ -0,0 +1,34 @@
++-- The open goal `returns-clause-safe` isn't only unproved. It is false: whatever this planner decides for two
++-- separate files with the same byte, the claim doesn't hold of it.
++
++from Prim.Native.Nat use suc, zero
++from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
++from Rattle.lastcopy.crate.proofs.Sanity use copies, one, two
++from Rattle.lastcopy.specs use At, Chosen, Decided, Safe
++from Rattle.lastcopy.types use Decision, Entry, Keep, Remove
++from RattleGenerated.Prelude use List, Some, inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌≢◌
++from std.Path use ap, ◌∙◌
++
++removed : (f g : Entry) (j : ℕ) (decision : Decision)
++    → At copies j g → g.contents ≡ f.contents → g.identity ≢ f.identity
++    → Chosen copies f decision → decision ≡ Remove
++removed _ g j _ at_g same differs chosen = elim chosen [
++  | inl way ↦ way.0
++  | inr way ↦ absurd (way.1 j g at_g same differs)
++]
++
++none_is_kept : (decisions : List Decision) (j : ℕ) (g : Entry)
++    → At decisions 0 Remove → At decisions 1 Remove → At copies j g → At decisions j Keep → ⊥
++none_is_kept _ zero _ first _ _ kept = grind only (first, kept)
++none_is_kept _ (suc zero) _ _ second _ kept = grind only (second, kept)
++none_is_kept _ (suc (suc _)) _ _ _ at_g _ = grind only at_g
++
++pub never_safe : (decisions : List Decision)
++    → length decisions ≡ 2 → Decided copies decisions → Safe copies decisions → ⊥
++never_safe decisions as_long decided safe =
++    let (a, at_a) = has_some decisions 0 (omega only as_long) in
++    let (b, at_b) = has_some decisions 1 (omega only as_long) in
++    let first = at_a ∙ ap Some (removed one two 1 a refl refl (λ same. omega only same) (decided 0 one a refl at_a)) in
++    let second = at_b ∙ ap Some (removed two one 0 b refl refl (λ same. omega only same) (decided 1 two b refl at_b)) in
++    let kept = safe 0 one refl first in
++    none_is_kept decisions kept.0 kept.1 first second kept.2 (kept.5 kept.0 kept.1 kept.2 refl)
 --- a/lastcopy/proofs/Keeping.antt
 +++ b1/lastcopy/proofs/Keeping.antt
 @@ -1,86 +0,0 @@
@@ -120,9 +157,11 @@
 -        ])
 --- a/lastcopy/proofs/Lib.antt
 +++ b1/lastcopy/proofs/Lib.antt
-@@ -4,7 +4,5 @@
+@@ -3,8 +3,7 @@
+ 
  pub mod Planning
  pub mod Sanity
++pub mod Impossible
  pub mod Answers
 -pub mod Keeping
 -pub mod Claim
