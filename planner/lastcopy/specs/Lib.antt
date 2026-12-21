@@ -49,17 +49,21 @@ Agrees entries f = (j : ℕ) (g : Entry) → At entries j g → g.identity ≡ f
 abbrev pub Consistent : List Entry → Type 0
 Consistent entries = (i : ℕ) (f : Entry) → At entries i f → Agrees entries f
 
-abbrev pub SmallerTwin : List Entry → Entry → Type 0
-SmallerTwin entries f =
-    (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents) × (g.identity < f.identity)
+-- Which of two files with the same bytes is kept: the one with the smaller identity.
+abbrev pub Better : Entry → Entry → Type 0
+Better g f = g.identity < f.identity
 
-abbrev pub NoSmallerTwin : List Entry → Entry → Type 0
-NoSmallerTwin entries f =
-    (j : ℕ) (g : Entry) → At entries j g → g.contents ≡ f.contents → g.identity < f.identity → ⊥
+abbrev pub BetterTwin : List Entry → Entry → Type 0
+BetterTwin entries f =
+    (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents) × (Better g f)
+
+abbrev pub NoBetterTwin : List Entry → Entry → Type 0
+NoBetterTwin entries f =
+    (j : ℕ) (g : Entry) → At entries j g → g.contents ≡ f.contents → Better g f → ⊥
 
 abbrev pub Chosen : List Entry → Entry → Decision → Type 0
 Chosen entries f decision =
-    ((decision ≡ Remove) × (SmallerTwin entries f)) ⊎ ((decision ≡ Keep) × (NoSmallerTwin entries f))
+    ((decision ≡ Remove) × (BetterTwin entries f)) ⊎ ((decision ≡ Keep) × (NoBetterTwin entries f))
 
 -- The first entries are decided as they should be.
 abbrev pub Decided : List Entry → List Decision → Type 0

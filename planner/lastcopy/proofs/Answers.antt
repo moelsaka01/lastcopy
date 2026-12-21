@@ -7,13 +7,13 @@ from Rattle.lastcopy.crate.needs use
     contradicted-loop-j-preserved-goal, contradicted-returns-clause-absent-goal,
     contradicted-returns-then-clash-clause-found-goal, contradictory-loop-i-preserved-goal,
     contradictory-returns-clause-absent-goal, contradictory-returns-then-clash-clause-found-goal,
-    has_smaller_twin-loop-j-preserved-goal, has_smaller_twin-returns-clause-absent-goal,
-    has_smaller_twin-returns-then-twin-clause-found-goal, plan-loop-i-init-goal, plan-loop-i-preserved-goal,
-    plan-returns-clause-safe-goal, plan-returns-clause-useful-goal, same_bytes-loop-i-preserved-goal,
+    has_better_twin-loop-j-preserved-goal, has_better_twin-returns-clause-absent-goal,
+    has_better_twin-returns-then-twin-clause-found-goal, plan-loop-i-init-goal, plan-loop-i-preserved-goal,
+    same_bytes-loop-i-preserved-goal,
     same_bytes-returns-goal
 from Rattle.lastcopy.crate.proofs.Planning use
-    decided_next, equal_lists, inside, is_safe, is_useful, last_or_before
-from Rattle.lastcopy.specs use Agrees, Decided, OneKept, Safe
+    decided_next, equal_lists, inside, last_or_before
+from Rattle.lastcopy.specs use Agrees, Better, Decided
 from RattleGenerated.Prelude use Some, inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, lengths
 from std.Path use ap, subst, sym, ◌∙◌
@@ -21,7 +21,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 -- ---- `same_bytes`
 
 pub same_bytes-loop-i-preserved {𝓁} : same_bytes-loop-i-preserved-goal {𝓁}
-same_bytes-loop-i-preserved known k below = elim (last_or_before k known.loop-i.i below) [
+same_bytes-loop-i-preserved known k below = elim (last_or_before k known.loop-i.i known.i.result known.i.is below) [
   | inl before ↦ known.loop-i.invariant k before
   | inr is_last ↦ grind
 ]
@@ -32,35 +32,46 @@ same_bytes-returns known =
         (λ k below. known.loop-i.invariant k (omega (below, known.loop-i-test.is)))),
       λ _. refl)
 
--- ---- `has_smaller_twin`
+-- ---- `has_better_twin`
 
-pub has_smaller_twin-returns-then-twin-clause-found {𝓁} : has_smaller_twin-returns-then-twin-clause-found-goal {𝓁}
-has_smaller_twin-returns-then-twin-clause-found known _ =
-    let both = known.is_smaller_twin-twin.ensures.value.0 known.if-twin.is in
+pub has_better_twin-returns-then-twin-clause-found {𝓁} : has_better_twin-returns-then-twin-clause-found-goal {𝓁}
+has_better_twin-returns-then-twin-clause-found known _ =
+    let both = known.is_better_twin-twin.ensures.value.0 known.if-twin.is in
     (known.loop-j.j, known.element-entries.value, known.element-entries.is, both.0, both.1)
 
-pub has_smaller_twin-loop-j-preserved {𝓁} : has_smaller_twin-loop-j-preserved-goal {𝓁}
-has_smaller_twin-loop-j-preserved known k g below at_g same smaller =
-    elim (last_or_before k known.loop-j.j below) [
+pub has_better_twin-loop-j-preserved {𝓁} : has_better_twin-loop-j-preserved-goal {𝓁}
+has_better_twin-loop-j-preserved known k g below at_g same smaller =
+    elim (last_or_before k known.loop-j.j known.j.result known.j.is below) [
       | inl before ↦ known.loop-j.invariant k g before at_g same smaller
       | inr is_last ↦
           let entry : g ≡ known.element-entries.value =
               inside (sym at_g ∙ ap (get_elem? known.args.entries.now) is_last ∙ known.element-entries.is) in
-          let twin = known.is_smaller_twin-twin.ensures.value.1
-              (sym (ap (λ it. it.contents) entry) ∙ same, subst (λ it. it.identity < known.args.entry.now.identity) entry smaller) in
+          let twin = known.is_better_twin-twin.ensures.value.1
+              (sym (ap (λ it. it.contents) entry) ∙ same, subst (λ it. Better it known.args.entry.now) entry smaller) in
           grind only (twin, known.if-twin.is)
     ]
 
-pub has_smaller_twin-returns-clause-absent {𝓁} : has_smaller_twin-returns-clause-absent-goal {𝓁}
-has_smaller_twin-returns-clause-absent known _ k g at_g same smaller =
+pub has_better_twin-returns-clause-absent {𝓁} : has_better_twin-returns-clause-absent-goal {𝓁}
+has_better_twin-returns-clause-absent known _ k g at_g same smaller =
     known.loop-j.invariant k g (omega (at_bound known.args.entries.now k at_g, known.loop-j-test.is)) at_g same smaller
 
 -- ---- `contradicted`
 
 pub contradicted-returns-then-clash-clause-found {𝓁} : contradicted-returns-then-clash-clause-found-goal {𝓁}
 contradicted-returns-then-clash-clause-found known _ =
-    let both = known.disagrees-clash.ensures.value.0 known.if-clash.is in
+    let both = known.disagrees-clash.ensures.found known.if-clash.is in
     (known.loop-j.j, known.element-entries.value, known.element-entries.is, both.0, both.1)
+
+pub contradicted-loop-j-preserved {𝓁} : contradicted-loop-j-preserved-goal {𝓁}
+contradicted-loop-j-preserved known k g below at_g same =
+    elim (last_or_before k known.loop-j.j known.j.result known.j.is below) [
+      | inl before ↦ known.loop-j.invariant k g before at_g same
+      | inr is_last ↦
+          let entry : g ≡ known.element-entries.value =
+              inside (sym at_g ∙ ap (get_elem? known.args.entries.now) is_last ∙ known.element-entries.is) in
+          ap (λ it. it.contents) entry
+          ∙ known.disagrees-clash.ensures.absent known.if-clash.is (sym (ap (λ it. it.identity) entry) ∙ same)
+    ]
 
 pub contradicted-returns-clause-absent {𝓁} : contradicted-returns-clause-absent-goal {𝓁}
 contradicted-returns-clause-absent known _ k g at_g same =
@@ -74,7 +85,7 @@ contradictory-returns-then-clash-clause-found known _ =
       known.contradicted-clash.ensures.found known.if-clash.is)
 
 pub contradictory-loop-i-preserved {𝓁} : contradictory-loop-i-preserved-goal {𝓁}
-contradictory-loop-i-preserved known k f below at_f = elim (last_or_before k known.loop-i.i below) [
+contradictory-loop-i-preserved known k f below at_f = elim (last_or_before k known.loop-i.i known.i.result known.i.is below) [
   | inl before ↦ known.loop-i.invariant k f before at_f
   | inr is_last ↦
       let entry : known.element-entries.value ≡ f =
@@ -101,21 +112,3 @@ plan-loop-i-preserved known =
         known.decide-decision.ensures.value in
     ( grind (lengths, known.push.ensures.value), omega,
       subst (λ it. Decided entries it) (sym known.push.ensures.value) next)
-
-pub plan-returns-clause-safe {𝓁} : plan-returns-clause-safe-goal {𝓁}
-plan-returns-clause-safe known decisions is =
-    let entries = known.args.entries.now in
-    let consistent = known.contradictory-clash.ensures.absent known.if-clash.is in
-    let as_long : length known.loop-i.decisions ≡ length entries =
-        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
-    subst (λ it. Safe entries it) (inside is)
-      (is_safe entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)
-
-pub plan-returns-clause-useful {𝓁} : plan-returns-clause-useful-goal {𝓁}
-plan-returns-clause-useful known decisions is =
-    let entries = known.args.entries.now in
-    let consistent = known.contradictory-clash.ensures.absent known.if-clash.is in
-    let as_long : length known.loop-i.decisions ≡ length entries =
-        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
-    subst (λ it. OneKept entries it) (inside is)
-      (is_useful entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)

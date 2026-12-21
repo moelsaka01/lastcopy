@@ -49,20 +49,20 @@ pub fn plan(entries: &[Entry]) -> Option<Vec<Decision>>
 fn decide(entries: &[Entry], entry: &Entry) -> Decision
     ensures { specs.Chosen entries.now entry.now result }
 {
-    let extra = has_smaller_twin(entries, entry);
+    let extra = has_better_twin(entries, entry);
     if extra {
         return Decision::Remove;
     }
     Decision::Keep
 }
 
-fn has_smaller_twin(entries: &[Entry], entry: &Entry) -> bool
-    ensures found { result ≡ true → specs.SmallerTwin entries.now entry.now }
-    ensures absent { result ≡ false → specs.NoSmallerTwin entries.now entry.now }
+fn has_better_twin(entries: &[Entry], entry: &Entry) -> bool
+    ensures found { result ≡ true → specs.BetterTwin entries.now entry.now }
+    ensures absent { result ≡ false → specs.NoBetterTwin entries.now entry.now }
 {
     let mut j = 0;
     while j < entries.len() {
-        let twin = is_smaller_twin(&entries[j], entry);
+        let twin = is_better_twin(&entries[j], entry);
         if twin {
             return true;
         }
@@ -71,8 +71,8 @@ fn has_smaller_twin(entries: &[Entry], entry: &Entry) -> bool
     false
 }
 
-fn is_smaller_twin(other: &Entry, entry: &Entry) -> bool
-    ensures { (result ≡ true) ↔ ((other.now.contents ≡ entry.now.contents) × (other.now.identity < entry.now.identity)) }
+fn is_better_twin(other: &Entry, entry: &Entry) -> bool
+    ensures { (result ≡ true) ↔ ((other.now.contents ≡ entry.now.contents) × (specs.Better other.now entry.now)) }
 {
     if other.identity >= entry.identity {
         return false;
@@ -112,7 +112,8 @@ fn contradicted(entries: &[Entry], entry: &Entry) -> bool
 }
 
 fn disagrees(other: &Entry, entry: &Entry) -> bool
-    ensures { (result ≡ true) ↔ ((other.now.identity ≡ entry.now.identity) × (other.now.contents ≢ entry.now.contents)) }
+    ensures found { result ≡ true → (other.now.identity ≡ entry.now.identity) × (other.now.contents ≢ entry.now.contents) }
+    ensures absent { result ≡ false → other.now.identity ≡ entry.now.identity → other.now.contents ≡ entry.now.contents }
 {
     if other.identity != entry.identity {
         return false;

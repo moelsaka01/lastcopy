@@ -46,17 +46,18 @@ jobs:
           fi
           cat false.log
           grep -q "add" false.log
-      - name: Prove the planner
+      - name: Prove the planner, and run what was proved
         id: planner
-        if: always()
         run: |
           rattle-run --proved --threads "$(nproc)" planner/lastcopy
-      - name: List every goal that the default tactic leaves (diagnostic)
-        if: always() && steps.planner.outcome == 'failure'
-        run: |
-          mkdir -p "$RUNNER_TEMP/goals"
-          cp -r planner/lastcopy "$RUNNER_TEMP/goals/lastcopy"
-          cd "$RUNNER_TEMP/goals/lastcopy"
-          rm proofs/Answers.antt
-          sed -i '/pub mod Answers/d' proofs/Lib.antt
-          rattle-run --proved --build-only --threads "$(nproc)" . || true
+          ls -la ~/.cache/rattleup/lastcopy-*/
+          if compgen -G "$HOME/.cache/rattleup/lastcopy-*/*.axioms"; then
+            echo "the verdict lists axioms"; cat ~/.cache/rattleup/lastcopy-*/*.axioms; exit 1
+          fi
+          echo "PROVED, with no axioms"
+      - name: "Broken on purpose: a planner that removes every copy"
+        if: always() && steps.width.outcome == 'success'
+        run: bash .github/broken.sh remove-every-copy 4 returns-clause-safe returns-clause-useful
+      - name: "Broken on purpose: a planner that removes nothing"
+        if: always() && steps.width.outcome == 'success'
+        run: bash .github/broken.sh keep-everything 3 returns-clause-useful

@@ -1,0 +1,137 @@
+--- a/lastcopy/proofs/Claim.antt
++++ b2/lastcopy/proofs/Claim.antt
+@@ -2,10 +2,10 @@
+ from RattleGenerated.Prelude use ThisTarget
+ mod Claim ⦃this_target : ThisTarget⦄ where
+ 
+-from Rattle.lastcopy.crate.needs use plan-returns-clause-safe-goal, plan-returns-clause-useful-goal
+-from Rattle.lastcopy.crate.proofs.Keeping use is_safe, is_useful
++from Rattle.lastcopy.crate.needs use plan-returns-clause-safe-goal
++from Rattle.lastcopy.crate.proofs.Keeping use is_safe
+ from Rattle.lastcopy.crate.proofs.Planning use inside
+-from Rattle.lastcopy.specs use OneKept, Safe
++from Rattle.lastcopy.specs use Safe
+ from RattleGenerated.Prelude use length, ◌≡◌
+ from std.Path use subst
+ 
+@@ -17,12 +17,3 @@
+         omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
+     subst (λ it. Safe entries it) (inside is)
+       (is_safe entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)
+-
+-pub plan-returns-clause-useful {𝓁} : plan-returns-clause-useful-goal {𝓁}
+-plan-returns-clause-useful known decisions is =
+-    let entries = known.args.entries.now in
+-    let consistent = known.contradictory-clash.ensures.absent known.if-clash.is in
+-    let as_long : length known.loop-i.decisions ≡ length entries =
+-        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
+-    subst (λ it. OneKept entries it) (inside is)
+-      (is_useful entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)
+--- a/lastcopy/proofs/Keeping.antt
++++ b2/lastcopy/proofs/Keeping.antt
+@@ -10,16 +10,6 @@
+     List, Some, inl, inr, length, refl, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+ from std.Path use ap, sym, ◌∙◌
+ 
+-apart : (a b : ℕ) → a ≢ b → (a < b) ⊎ (b < a)
+-apart a b differs =
+-    let sides : (a < b) ⊎ (b ≤ a) = omega in
+-    elim sides [
+-      | inl below ↦ inl below
+-      | inr above ↦
+-          let which : (b < a) ⊎ (a ≡ b) = omega only above in
+-          elim which [ inl strictly ↦ inr strictly | inr same ↦ absurd (differs same) ]
+-    ]
+-
+ keep_is_not_remove : Keep ≡ Remove → ⊥
+ keep_is_not_remove same = cc only same
+ 
+@@ -29,58 +19,8 @@
+     (consistent : Consistent entries) (as_long : length decisions ≡ length entries)
+     (decided : Decided entries decisions) where
+ 
+-  choose : (i : ℕ) (f : Entry) → At entries i f
+-      → ((At decisions i Remove) × (BetterTwin entries f)) ⊎ ((At decisions i Keep) × (NoBetterTwin entries f))
+-  choose i f at_f =
+-      let (decision, at_i) = has_some decisions i (omega (at_bound entries i at_f, as_long)) in
+-      elim (decided i f decision at_f at_i) [
+-        | inl way ↦ inl (at_i ∙ ap Some way.0, way.1)
+-        | inr way ↦ inr (at_i ∙ ap Some way.0, way.1)
+-      ]
+-
+-  -- Going to a smaller twin again and again ends at one that has none.
+-  smallest : (fuel i : ℕ) (f : Entry) → At entries i f → f.identity < fuel
+-      → (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents) × (g.identity ≤ f.identity)
+-        × (NoBetterTwin entries g)
+-  smallest zero _ _ _ below = absurd (omega only below)
+-  smallest (suc fuel) i f at_f below = elim (choose i f at_f) [
+-    | inl way ↦
+-        let twin = way.1 in
+-        let found = smallest fuel twin.0 twin.1 twin.2 (omega only (twin.4, below)) in
+-        (found.0, found.1, found.2, found.3 ∙ twin.3, omega only (found.4, twin.4), found.5)
+-    | inr way ↦ (i, f, at_f, refl, omega, way.1)
+-  ]
+-
+-  -- Every entry for that file is kept.
+-  all_kept : (j : ℕ) (g : Entry) → At entries j g → NoBetterTwin entries g
+-      → (k : ℕ) (h : Entry) → At entries k h → h.identity ≡ g.identity → At decisions k Keep
+-  all_kept j g at_g none k h at_h same = elim (choose k h at_h) [
+-    | inl way ↦
+-        let twin = way.1 in
+-        let bytes = consistent j g at_g k h at_h same in
+-        absurd (none twin.0 twin.1 twin.2 (twin.3 ∙ bytes) (omega only (twin.4, same)))
+-    | inr way ↦ way.0
+-  ]
+-
++  -- True, and worth nothing: nothing is ever removed.
+   pub is_safe : Safe entries decisions
+-  is_safe i f at_f removed = elim (choose i f at_f) [
+-    | inl way ↦
+-        let twin = way.1 in
+-        let kept = smallest (suc twin.1.identity) twin.0 twin.1 twin.2 omega in
+-        ( kept.0, kept.1, kept.2, kept.3 ∙ twin.3, (λ same. omega only (same, kept.4, twin.4)),
+-          all_kept kept.0 kept.1 kept.2 kept.5)
+-    | inr way ↦ absurd (keep_is_not_remove (inside (sym way.0 ∙ removed)))
+-  ]
+-
+-  pub is_useful : OneKept entries decisions
+-  is_useful i f at_f =
+-      let kept = smallest (suc f.identity) i f at_f omega in
+-      ( kept.0, kept.1, kept.2, kept.3, all_kept kept.0 kept.1 kept.2 kept.5,
+-        λ k h at_h same differs. elim (choose k h at_h) [
+-          | inl way ↦ way.0
+-          | inr way ↦ absurd
+-              (elim (apart h.identity kept.1.identity differs) [
+-                | inl below ↦ kept.5 k h at_h (same ∙ sym kept.3) below
+-                | inr above ↦ way.1 kept.0 kept.1 kept.2 (kept.3 ∙ sym same) above
+-              ])
+-        ])
++  is_safe i f at_f removed =
++      let (decision, at_i) = has_some decisions i (omega (at_bound entries i at_f, as_long)) in
++      absurd (keep_is_not_remove (sym (decided i f decision at_f at_i) ∙ inside (sym at_i ∙ removed)))
+--- a/lastcopy/specs/Lib.antt
++++ b2/lastcopy/specs/Lib.antt
+@@ -62,8 +62,7 @@
+     (j : ℕ) (g : Entry) → At entries j g → g.contents ≡ f.contents → Better g f → ⊥
+ 
+ abbrev pub Chosen : List Entry → Entry → Decision → Type 0
+-Chosen entries f decision =
+-    ((decision ≡ Remove) × (BetterTwin entries f)) ⊎ ((decision ≡ Keep) × (NoBetterTwin entries f))
++Chosen _ _ decision = decision ≡ Keep
+ 
+ -- The first entries are decided as they should be.
+ abbrev pub Decided : List Entry → List Decision → Type 0
+--- a/lastcopy/src/main.rt
++++ b2/lastcopy/src/main.rt
+@@ -49,10 +49,7 @@
+ fn decide(entries: &[Entry], entry: &Entry) -> Decision
+     ensures { specs.Chosen entries.now entry.now result }
+ {
+-    let extra = has_better_twin(entries, entry);
+-    if extra {
+-        return Decision::Remove;
+-    }
++    let _extra = has_better_twin(entries, entry); // BROKEN ON PURPOSE: the answer is ignored
+     Decision::Keep
+ }
+ 

@@ -1,0 +1,28 @@
+-- The two clauses of `plan` that are the claim.
+from RattleGenerated.Prelude use ThisTarget
+mod Claim ⦃this_target : ThisTarget⦄ where
+
+from Rattle.lastcopy.crate.needs use plan-returns-clause-safe-goal, plan-returns-clause-useful-goal
+from Rattle.lastcopy.crate.proofs.Keeping use is_safe, is_useful
+from Rattle.lastcopy.crate.proofs.Planning use inside
+from Rattle.lastcopy.specs use OneKept, Safe
+from RattleGenerated.Prelude use length, ◌≡◌
+from std.Path use subst
+
+pub plan-returns-clause-safe {𝓁} : plan-returns-clause-safe-goal {𝓁}
+plan-returns-clause-safe known decisions is =
+    let entries = known.args.entries.now in
+    let consistent = known.contradictory-clash.ensures.absent known.if-clash.is in
+    let as_long : length known.loop-i.decisions ≡ length entries =
+        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
+    subst (λ it. Safe entries it) (inside is)
+      (is_safe entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)
+
+pub plan-returns-clause-useful {𝓁} : plan-returns-clause-useful-goal {𝓁}
+plan-returns-clause-useful known decisions is =
+    let entries = known.args.entries.now in
+    let consistent = known.contradictory-clash.ensures.absent known.if-clash.is in
+    let as_long : length known.loop-i.decisions ≡ length entries =
+        omega (known.loop-i.invariant.0, known.loop-i.invariant.1, known.loop-i-test.is) in
+    subst (λ it. OneKept entries it) (inside is)
+      (is_useful entries known.loop-i.decisions consistent as_long known.loop-i.invariant.2)

@@ -4,5 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Planning
 pub mod Sanity
 pub mod Answers
+pub mod Keeping
+pub mod Claim
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
