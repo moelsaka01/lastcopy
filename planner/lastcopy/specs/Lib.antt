@@ -1,0 +1,68 @@
+-- What `plan` promises. Only the first part has to be read to know the claim.
+
+from Rattle.lastcopy.types use Decision, Entry, Keep, Remove
+from RattleGenerated.Prelude use
+    List, Some, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+
+-- ---- The claim
+
+-- `list` has `x` at position `i`, counting from 0. It is false past the end.
+abbrev pub At : {A : Type 0} → List A → ℕ → A → Type 0
+At list i x = get_elem? list i ≡ Some x
+
+-- For each entry `f` that the plan removes, there is an entry `g` with the same bytes, whose file is a
+-- different one, and that file is kept: neither `g` nor any other entry for the same file is removed.
+abbrev pub Safe : List Entry → List Decision → Type 0
+Safe entries decisions =
+    (i : ℕ) (f : Entry)
+    → At entries i f
+    → At decisions i Remove
+    → (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents) × (g.identity ≢ f.identity)
+      × ((k : ℕ) (h : Entry) → At entries k h → h.identity ≡ g.identity → At decisions k Keep)
+
+-- For each entry `f`, exactly one file with its bytes is kept: that of `g`. Each entry for that file is kept,
+-- and each entry with the same bytes for any other file is removed. So a plan that removes nothing fails this
+-- as soon as two separate files have the same bytes.
+abbrev pub OneKept : List Entry → List Decision → Type 0
+OneKept entries decisions =
+    (i : ℕ) (f : Entry)
+    → At entries i f
+    → (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents)
+      × ((k : ℕ) (h : Entry) → At entries k h → h.identity ≡ g.identity → At decisions k Keep)
+      × ((k : ℕ) (h : Entry)
+        → At entries k h → h.contents ≡ f.contents → h.identity ≢ g.identity → At decisions k Remove)
+
+-- One file is listed twice, with different bytes. Only then does `plan` refuse.
+abbrev pub Contradicted : List Entry → Entry → Type 0
+Contradicted entries f =
+    (j : ℕ) × (g : Entry) × (At entries j g) × (g.identity ≡ f.identity) × (g.contents ≢ f.contents)
+
+abbrev pub Contradictory : List Entry → Type 0
+Contradictory entries = (i : ℕ) × (f : Entry) × (At entries i f) × (Contradicted entries f)
+
+-- ---- Used between `plan` and the functions that it calls
+
+abbrev pub Agrees : List Entry → Entry → Type 0
+Agrees entries f = (j : ℕ) (g : Entry) → At entries j g → g.identity ≡ f.identity → g.contents ≡ f.contents
+
+abbrev pub Consistent : List Entry → Type 0
+Consistent entries = (i : ℕ) (f : Entry) → At entries i f → Agrees entries f
+
+abbrev pub SmallerTwin : List Entry → Entry → Type 0
+SmallerTwin entries f =
+    (j : ℕ) × (g : Entry) × (At entries j g) × (g.contents ≡ f.contents) × (g.identity < f.identity)
+
+abbrev pub NoSmallerTwin : List Entry → Entry → Type 0
+NoSmallerTwin entries f =
+    (j : ℕ) (g : Entry) → At entries j g → g.contents ≡ f.contents → g.identity < f.identity → ⊥
+
+abbrev pub Chosen : List Entry → Entry → Decision → Type 0
+Chosen entries f decision =
+    ((decision ≡ Remove) × (SmallerTwin entries f)) ⊎ ((decision ≡ Keep) × (NoSmallerTwin entries f))
+
+-- The first entries are decided as they should be.
+abbrev pub Decided : List Entry → List Decision → Type 0
+Decided entries decisions =
+    (i : ℕ) (f : Entry) (decision : Decision)
+    → At entries i f → At decisions i decision → Chosen entries f decision

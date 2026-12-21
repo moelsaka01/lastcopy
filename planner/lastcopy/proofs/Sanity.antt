@@ -1,0 +1,38 @@
+-- The claim says something: it is false of a plan that removes every copy, and of one that removes none.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.lastcopy.specs use At, OneKept, Safe
+from Rattle.lastcopy.types use Decision, Entry, Keep, Remove
+from RattleGenerated.Prelude use List, Some, [], refl, ℕ, ◌∷◌, ◌≡◌, ◌≢◌
+
+abbrev one : Entry
+one = record { identity = 1; contents = [ 7 ] }
+
+abbrev two : Entry
+two = record { identity = 2; contents = [ 7 ] }
+
+-- Two separate files with the same byte.
+abbrev copies : List Entry
+copies = [ one, two ]
+
+pub removing_every_copy_is_not_safe : Safe copies [ Remove, Remove ] → ⊥
+removing_every_copy_is_not_safe safe =
+    let kept = safe 0 one refl refl in
+    never kept.0 (kept.5 kept.0 kept.1 kept.2 refl)
+  where
+    never : (j : ℕ) → At [ Remove, Remove ] j Keep → ⊥
+    never zero at_j = grind only at_j
+    never (suc zero) at_j = grind only at_j
+    never (suc (suc _)) at_j = grind only at_j
+
+pub removing_no_copy_is_not_useful : OneKept copies [ Keep, Keep ] → ⊥
+removing_no_copy_is_not_useful useful =
+    let kept = useful 0 one refl in
+    go kept.1.identity kept.5
+  where
+    go : (n : ℕ)
+        → ((k : ℕ) (h : Entry) → At copies k h → h.contents ≡ [ 7 ] → h.identity ≢ n → At [ Keep, Keep ] k Remove)
+        → ⊥
+    go zero removed = grind only (removed 0 one refl refl (λ same. omega only same))
+    go (suc zero) removed = grind only (removed 1 two refl refl (λ same. omega only same))
+    go (suc (suc n)) removed = grind only (removed 0 one refl refl (λ same. omega only same))

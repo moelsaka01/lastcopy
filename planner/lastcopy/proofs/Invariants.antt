@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.lastcopy.crate.given use
+    contradicted-given, contradictory-given, has_smaller_twin-given, plan-given, same_bytes-given
+from Rattle.lastcopy.specs use Agrees, At, Decided
+from Rattle.lastcopy.types use Entry
+from RattleGenerated.Prelude use length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub plan {𝓁} : plan-given {𝓁, _}
+plan = record {
+  loop-i = λ now.
+      (length now.decisions ≡ now.i) × (now.i ≤ length now.entries.now) × (Decided now.entries.now now.decisions);
+  loop-i-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub has_smaller_twin {𝓁} : has_smaller_twin-given {𝓁, _}
+has_smaller_twin = record {
+  loop-j = λ now.
+      (k : ℕ) (g : Entry)
+      → k < now.j
+      → At now.entries.now k g
+      → g.contents ≡ now.entry.now.contents
+      → g.identity < now.entry.now.identity
+      → ⊥;
+  loop-j-measure = λ now. length now.entries - now.j;
+}
+
+abbrev pub contradictory {𝓁} : contradictory-given {𝓁, _}
+contradictory = record {
+  loop-i = λ now. (k : ℕ) (f : Entry) → k < now.i → At now.entries.now k f → Agrees now.entries.now f;
+  loop-i-measure = λ now. length now.entries - now.i;
+}
+
+abbrev pub contradicted {𝓁} : contradicted-given {𝓁, _}
+contradicted = record {
+  loop-j = λ now.
+      (k : ℕ) (g : Entry)
+      → k < now.j
+      → At now.entries.now k g
+      → g.identity ≡ now.entry.now.identity
+      → g.contents ≡ now.entry.now.contents;
+  loop-j-measure = λ now. length now.entries - now.j;
+}
+
+abbrev pub same_bytes {𝓁} : same_bytes-given {𝓁, _}
+same_bytes = record {
+  loop-i = λ now. (k : ℕ) → k < now.i → get_elem? now.left.now k ≡ get_elem? now.right.now k;
+  loop-i-measure = λ now. length now.left - now.i;
+}

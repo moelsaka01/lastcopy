@@ -1,0 +1,196 @@
+//! Plans which duplicate files to remove. It never opens or deletes a file.
+//!
+//! The claim is `plan`'s contract. Its words are defined at the top of `specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// One line of a scan. `identity` names the file itself, not its path: on Linux it is the device number
+/// times 2^64 plus the inode number. So hard links, and one path that is listed twice, share an identity.
+#[derive(Drop)]
+pub struct Entry {
+    pub identity: u128,
+    pub contents: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub enum Decision {
+    Keep,
+    Remove,
+}
+
+/// Decides each entry, in order. It refuses a scan in which one file has two different contents,
+/// since that file changed while it was scanned.
+pub fn plan(entries: &[Entry]) -> Option<Vec<Decision>>
+    ensures aligned {
+        (decisions : List types.Decision) → result ≡ Some decisions → length decisions ≡ length entries.now
+    }
+    ensures safe { (decisions : List types.Decision) → result ≡ Some decisions → specs.Safe entries.now decisions }
+    ensures useful {
+        (decisions : List types.Decision) → result ≡ Some decisions → specs.OneKept entries.now decisions
+    }
+    ensures refuses { result ≡ None → specs.Contradictory entries.now }
+{
+    let clash = contradictory(entries);
+    if clash {
+        return None;
+    }
+    let mut decisions = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let decision = decide(entries, &entries[i]);
+        decisions.push(decision);
+        i += 1;
+    }
+    Some(decisions)
+}
+
+/// Of the files with the same bytes, the one with the smallest identity is kept.
+fn decide(entries: &[Entry], entry: &Entry) -> Decision
+    ensures { specs.Chosen entries.now entry.now result }
+{
+    let extra = has_smaller_twin(entries, entry);
+    if extra {
+        return Decision::Remove;
+    }
+    Decision::Keep
+}
+
+fn has_smaller_twin(entries: &[Entry], entry: &Entry) -> bool
+    ensures found { result ≡ true → specs.SmallerTwin entries.now entry.now }
+    ensures absent { result ≡ false → specs.NoSmallerTwin entries.now entry.now }
+{
+    let mut j = 0;
+    while j < entries.len() {
+        let twin = is_smaller_twin(&entries[j], entry);
+        if twin {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn is_smaller_twin(other: &Entry, entry: &Entry) -> bool
+    ensures { (result ≡ true) ↔ ((other.now.contents ≡ entry.now.contents) × (other.now.identity < entry.now.identity)) }
+{
+    if other.identity >= entry.identity {
+        return false;
+    }
+    same_bytes(&other.contents, &entry.contents)
+}
+
+/// Whether one file is listed with two different contents.
+fn contradictory(entries: &[Entry]) -> bool
+    ensures found { result ≡ true → specs.Contradictory entries.now }
+    ensures absent { result ≡ false → specs.Consistent entries.now }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        let clash = contradicted(entries, &entries[i]);
+        if clash {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contradicted(entries: &[Entry], entry: &Entry) -> bool
+    ensures found { result ≡ true → specs.Contradicted entries.now entry.now }
+    ensures absent { result ≡ false → specs.Agrees entries.now entry.now }
+{
+    let mut j = 0;
+    while j < entries.len() {
+        let clash = disagrees(&entries[j], entry);
+        if clash {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn disagrees(other: &Entry, entry: &Entry) -> bool
+    ensures { (result ≡ true) ↔ ((other.now.identity ≡ entry.now.identity) × (other.now.contents ≢ entry.now.contents)) }
+{
+    if other.identity != entry.identity {
+        return false;
+    }
+    let same = same_bytes(&other.contents, &entry.contents);
+    if same {
+        return false;
+    }
+    true
+}
+
+/// Compares the bytes themselves. There is no hash anywhere.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (left.now ≡ right.now) }
+{
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- A sample, to show that the proved program runs. `main` exits with 0 if each decision is the expected one.
+
+#[partial]
+fn main() -> u8 {
+    let mut entries = Vec::new();
+    entries.push(sample(20, 7, 3));
+    entries.push(sample(10, 7, 3));
+    entries.push(sample(20, 7, 3)); // the first file again
+    entries.push(sample(30, 7, 4)); // one byte longer
+    entries.push(sample(10, 7, 3)); // a hard link to the second
+    let decisions = match plan(&entries) {
+        Some(decisions) => decisions,
+        None => return 1,
+    };
+    if decisions.len() != 5 {
+        return 2;
+    }
+    if !removes(&decisions[0]) {
+        return 3;
+    }
+    if removes(&decisions[1]) {
+        return 4;
+    }
+    if !removes(&decisions[2]) {
+        return 5;
+    }
+    if removes(&decisions[3]) {
+        return 6;
+    }
+    if removes(&decisions[4]) {
+        return 7;
+    }
+
+    let mut changed = Vec::new();
+    changed.push(sample(10, 7, 3));
+    changed.push(sample(10, 8, 3)); // the same file with other bytes
+    match plan(&changed) {
+        Some(_decisions) => 8,
+        None => 0,
+    }
+}
+
+#[partial]
+fn sample(identity: u128, byte: u8, length: usize) -> Entry {
+    Entry { identity, contents: std::vec::from_elem(byte, length) }
+}
+
+fn removes(decision: &Decision) -> bool {
+    match decision {
+        Decision::Keep => false,
+        Decision::Remove => true,
+    }
+}

@@ -10,8 +10,8 @@ concurrency:
   group: prove
   cancel-in-progress: true
 jobs:
-  upstream:
-    name: upstream example
+  prove:
+    name: prove
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -46,3 +46,17 @@ jobs:
           fi
           cat false.log
           grep -q "add" false.log
+      - name: Prove the planner
+        id: planner
+        if: always()
+        run: |
+          rattle-run --proved --threads "$(nproc)" planner/lastcopy
+      - name: List every goal that the default tactic leaves (diagnostic)
+        if: always() && steps.planner.outcome == 'failure'
+        run: |
+          mkdir -p "$RUNNER_TEMP/goals"
+          cp -r planner/lastcopy "$RUNNER_TEMP/goals/lastcopy"
+          cd "$RUNNER_TEMP/goals/lastcopy"
+          rm proofs/Answers.antt
+          sed -i '/pub mod Answers/d' proofs/Lib.antt
+          rattle-run --proved --build-only --threads "$(nproc)" . || true
