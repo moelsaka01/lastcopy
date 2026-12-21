@@ -1,0 +1,48 @@
+name: prove
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: prove
+  cancel-in-progress: true
+jobs:
+  upstream:
+    name: upstream example
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain and prove upstream's example
+        id: width
+        uses: mikamika06/rattleup@42b966a2ca8f69924090d3b66606c5a963564931 # v1.0.1
+        with:
+          sha256: 71fce15c5c67b74e81a5236d9e5d1a3018adb6ad7244cd82bafa6cd810b3d78f
+          project: upstream/width
+      - name: Check the compiler's own hash
+        run: echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  $RATTLE_HOME/bin/rattle" | sha256sum -c -
+      - name: Run what was proved (its contract makes it exit with 6)
+        env:
+          EXECUTABLE: ${{ steps.width.outputs.executables }}
+        run: |
+          status=0
+          "$EXECUTABLE" || status=$?
+          test "$status" = 6
+          ls -la "$(dirname "$EXECUTABLE")"
+          cat "$(dirname "$EXECUTABLE")"/*.axioms 2> /dev/null || echo "no axioms file"
+      - name: Make the same example's contract false
+        run: |
+          mkdir -p "$RUNNER_TEMP/false"
+          cp -r upstream/width "$RUNNER_TEMP/false/width"
+          sed -i 's/ensures { result ≡ a + b }/ensures { result ≡ a + b + 1 }/' "$RUNNER_TEMP/false/width/src/main.rt"
+          ! cmp -s upstream/width/src/main.rt "$RUNNER_TEMP/false/width/src/main.rt"
+          if rattle-run --proved --build-only "$RUNNER_TEMP/false/width" > false.log 2>&1; then
+            echo "the false contract was accepted"; exit 1
+          fi
+          cat false.log
+          grep -q "add" false.log
