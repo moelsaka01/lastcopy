@@ -209,6 +209,60 @@ def many_random_files(d):
     print(f"    {count} of {len(paths)} files were moved and put back")
 
 
+# ---- Several runs. If every quarantine folder is deleted, a copy of everything has to be left.
+
+def contents_outside(top, quarantines):
+    """The digests of all files below `top` that aren't in one of these folders."""
+    found = set()
+    for at, folders, files in os.walk(top):
+        folders[:] = [it for it in folders if os.path.join(at, it) not in quarantines]
+        found |= {digest(os.path.join(at, it)) for it in files if not os.path.islink(os.path.join(at, it))}
+    return found
+
+
+def new_file_with_a_larger_inode(path, than):
+    """Puts a new copy of a file in its place, as an editor or a backup does."""
+    extra = []
+    while True:
+        copy = f"{path}.{len(extra)}"
+        shutil.copyfile(path, copy)
+        if os.stat(copy).st_ino > than:
+            os.rename(copy, path)
+            break
+        extra.append(copy)
+        assert len(extra) < 5000
+    for it in extra:
+        os.remove(it)
+
+
+def an_old_quarantine(d, quarantined_is_smaller):
+    for it in "ab":
+        write(f"{d}/all/photos/{it}", b"the only picture")
+    run("--quarantine", f"{d}/all/old", f"{d}/all/photos")
+    [kept] = os.listdir(f"{d}/all/photos")
+    kept, inside = f"{d}/all/photos/{kept}", f"{d}/all/old/1"
+    if quarantined_is_smaller:
+        new_file_with_a_larger_inode(kept, os.stat(inside).st_ino)
+    assert (os.stat(inside).st_ino < os.stat(kept).st_ino) is quarantined_is_smaller
+    before = tree(f"{d}/all")
+    done = subprocess.run([PROGRAM, "--json", "--quarantine", f"{d}/new", f"{d}/all"], capture_output=True)
+    left = contents_outside(d, {f"{d}/all/old", f"{d}/new"})
+    assert digest(kept) in left if os.path.exists(kept) else False, \
+        f"THE LAST COPY IS IN QUARANTINE: photos has {os.listdir(f'{d}/all/photos')}, new has {os.listdir(f'{d}/new')}"
+    assert tree(f"{d}/all") == before, f"THE OLD QUARANTINE CHANGED: it has {os.listdir(f'{d}/all/old')}"
+    return json.loads(done.stdout)
+
+
+@test
+def an_old_quarantine_with_a_larger_id(d):
+    an_old_quarantine(d, False)
+
+
+@test
+def an_old_quarantine_with_a_smaller_id(d):
+    an_old_quarantine(d, True)
+
+
 # ---- Hard links
 
 @test
