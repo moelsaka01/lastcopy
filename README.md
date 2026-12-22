@@ -30,9 +30,10 @@ go wrong. This is an experiment: keep a backup.
 
 ## Download
 
-**There is no release yet.** CI already builds and tests the archive for 0.1.0. Once that is published, it will be on the
-releases page: one program for x86-64 Linux that needs nothing else installed, only a processor with AVX2. To check it
-before you run it:
+Get `lastcopy-x86_64-linux.tar.gz` and `SHA256SUMS` from the
+[releases page](https://github.com/moelsaka01/lastcopy/releases). It is one program for x86-64 Linux that needs nothing
+else installed, only a processor with AVX2. CI built it and ran the tests on that same file. To check it before you run
+it:
 
 ```
 sha256sum -c SHA256SUMS

@@ -1,5 +1,3 @@
-# lastcopy 0.1.0 (draft)
-
 **The plan is proved never to remove your last copy. The code that moves files is tested, not proved.**
 
 This is the first version, and an experiment. It finds files with identical bytes, moves the extra copies into a
@@ -26,4 +24,5 @@ quarantine folder if you ask, and puts them back if you change your mind. It nev
 - You can't choose which copy is kept.
 - It runs on x86-64 Linux only. It isn't tested on network file systems, or on folders with many thousands of files.
 
-[CLAIM.md](CLAIM.md) has the details.
+[CLAIM.md](https://github.com/moelsaka01/lastcopy/blob/v0.1.0/CLAIM.md) has the details, and the
+[README](https://github.com/moelsaka01/lastcopy/blob/v0.1.0/README.md#download) says how to check the download.
