@@ -10,7 +10,7 @@
 
 #![dialect(Rust)]
 
-use crate::scan::report::{Report, path_fields, quoted, shown};
+use crate::scan::report::{Problem, Report, path_fields, quoted, shown};
 use crate::scan::{
     COMPLETE, FAILED, Found, INCOMPLETE, NO_PARTNER, Stamp, complain, difference, folder_of, identity_of, joined,
     name_start, open_to_read, print, stamp_of, to_os,
@@ -40,6 +40,17 @@ const HEADER: &str = "lastcopy quarantine 1
 # To put everything back: lastcopy --restore THIS_FOLDER
 # Keep this file for as long as you might want that. Nothing here is deleted for you.
 ";
+
+/// How every manifest of any version starts.
+const MARK: &str = "lastcopy quarantine ";
+
+/// Whether a folder is a quarantine. What is in one is about to be deleted, so it must never count as a copy.
+pub enum Kind {
+    Ordinary,
+    Quarantine,
+    /// It may be one, and this is why that can't be told.
+    Unclear(String),
+}
 
 /// Where a quarantine will be.
 pub struct Place {
@@ -148,6 +159,184 @@ fn canonical(path: &[u8]) -> io::Result<Vec<u8>> {
     Ok(fs::canonicalize(to_os(path))?.into_os_string().into_vec())
 }
 
+// ---- Recognising a quarantine
+
+/// Tells a quarantine by its manifest. Call it after listing the folder: the manifest's start is on the disk before the
+/// first file is moved in, so whoever saw a moved file in the list finds the manifest too.
+#[partial]
+#[unconfined]
+pub fn kind_of(folder: &[u8]) -> Kind {
+    let mut file = match open_to_read(&joined(folder, MANIFEST.as_bytes())) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.kind() == ErrorKind::NotFound {
+                return Kind::Ordinary;
+            }
+            return Kind::Unclear(format!("its file `manifest` can't be opened: {error}"));
+        }
+    };
+    match file.metadata() {
+        Ok(status) => {
+            if status.is_dir() {
+                return Kind::Ordinary;
+            }
+            if !status.is_file() {
+                return Kind::Unclear(String::from("its `manifest` is a special file"));
+            }
+        }
+        Err(error) => return Kind::Unclear(format!("its file `manifest` can't be read: {error}")),
+    }
+    let mut start = vec![0u8; STEP];
+    let count = match fill(&mut file, &mut start) {
+        Ok(count) => count,
+        Err(error) => return Kind::Unclear(format!("its file `manifest` can't be read: {error}")),
+    };
+    if is_manifest(&start[..count]) {
+        return Kind::Quarantine;
+    }
+    if !is_cut_or_blank(&start[..count]) {
+        return Kind::Ordinary;
+    }
+    match has_numbered_file(folder) {
+        Ok(false) => Kind::Ordinary,
+        Ok(true) => Kind::Unclear(String::from("its file `manifest` is empty or cut off, and it has numbered files")),
+        Err(error) => Kind::Unclear(format!("its file `manifest` is empty or cut off, and it can't be listed: {error}")),
+    }
+}
+
+/// Whether this is the start of a manifest. One line of it that is still whole is enough, so that a damaged manifest
+/// is recognised too.
+#[partial]
+fn is_manifest(bytes: &[u8]) -> bool {
+    let mark = MARK.as_bytes();
+    if bytes.len() >= mark.len() && bytes[..mark.len()] == *mark {
+        return true;
+    }
+    let mut known = Vec::new();
+    let header = HEADER.as_bytes();
+    let mut start = 0;
+    for i in 0..header.len() {
+        if header[i] == b'\n' {
+            known.push(header[start..i].to_vec());
+            start = i + 1;
+        }
+    }
+    start = 0;
+    for i in 0..bytes.len() {
+        if bytes[i] != b'\n' {
+            continue;
+        }
+        let mut end = i;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let line = bytes[start..end].to_vec();
+        start = i + 1;
+        if parse_line(&line).is_some() {
+            return true;
+        }
+        for it in &known {
+            if *it == line {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether this is what a stopped or failing computer can leave of a manifest: nothing, its first bytes, or zeros.
+#[partial]
+fn is_cut_or_blank(bytes: &[u8]) -> bool {
+    let header = HEADER.as_bytes();
+    if bytes.len() <= header.len() && header[..bytes.len()] == *bytes {
+        return true;
+    }
+    for &byte in bytes {
+        if byte != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[partial]
+#[unconfined]
+fn has_numbered_file(folder: &[u8]) -> io::Result<bool> {
+    for entry in fs::read_dir(to_os(folder))? {
+        if number_of(&entry?.file_name().into_vec()).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The nearest quarantine that this folder is or is in, or the nearest folder around it that may be one.
+#[partial]
+#[unconfined]
+fn quarantine_around(folder: &[u8]) -> io::Result<Option<(Vec<u8>, Kind)>> {
+    let mut around = canonical(folder)?;
+    let mut unclear = None;
+    loop {
+        match kind_of(&around) {
+            Kind::Ordinary => {}
+            Kind::Quarantine => return Ok(Some((around, Kind::Quarantine))),
+            Kind::Unclear(why) => {
+                if unclear.is_none() {
+                    unclear = Some((around.clone(), Kind::Unclear(why)));
+                }
+            }
+        }
+        if around.len() <= 1 {
+            return Ok(unclear);
+        }
+        around = folder_of(&around);
+    }
+}
+
+/// Refuses the whole scan if one of its folders or files is a quarantine or is in one. If that can't be told of one, it
+/// notes why, and gives only the others.
+#[partial]
+#[unconfined]
+pub fn scannable(roots: &[Vec<u8>], report: &mut Report) -> Result<Vec<Vec<u8>>, String> {
+    let mut usable = Vec::new();
+    for root in roots {
+        let folder = match fs::symlink_metadata(to_os(root)) {
+            Ok(status) => {
+                if status.is_dir() {
+                    root.clone()
+                } else {
+                    folder_of(root)
+                }
+            }
+            Err(_) => {
+                // The scan reports it.
+                usable.push(root.clone());
+                continue;
+            }
+        };
+        match quarantine_around(&folder) {
+            Ok(None) => usable.push(root.clone()),
+            Ok(Some((place, Kind::Unclear(why)))) => {
+                let error = format!("not scanned, since {} may be a quarantine folder: {why}", shown(&place));
+                report.errors.push(Problem { path: root.clone(), error });
+            }
+            Ok(Some((place, _))) => {
+                return Err(format!(
+                    "lastcopy: {} can't be scanned: {} is a quarantine folder, so what is in it may be about to be \
+                     deleted. Nothing was moved\n",
+                    shown(root),
+                    shown(&place),
+                ));
+            }
+            Err(error) => {
+                let error = format!("not scanned, since the folders around it can't be checked: {error}");
+                report.errors.push(Problem { path: root.clone(), error });
+            }
+        }
+    }
+    Ok(usable)
+}
+
 // ---- Choosing the folder
 
 #[partial]
@@ -208,6 +397,11 @@ pub fn choose(folder: &[u8], roots: &[Vec<u8>]) -> Result<Place, String> {
             }
             Err(error) => return Err(refusal(folder, &format!("{} can't be checked: {error}", shown(root)))),
         }
+    }
+
+    // Whoever deletes the outer one would delete this one with it.
+    if let Ok(Some((outer, Kind::Quarantine))) = quarantine_around(&existing) {
+        return Err(refusal(folder, &format!("{} is a quarantine folder already", shown(&outer))));
     }
 
     let mut around = existing;
@@ -271,6 +465,10 @@ fn begin_in(place: &Place) -> io::Result<Run> {
         return Err(io::Error::other("it was replaced by another folder"));
     }
 
+    // The scan may have taken long. If something was put here meanwhile, the user would delete it with the rest.
+    if has_more_than(&place.path, 0)? {
+        return Err(io::Error::other("something was put in it during the scan"));
+    }
     let path = joined(&place.path, MANIFEST.as_bytes());
     let mut manifest =
         OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(O_NOFOLLOW).open(to_os(&path))?;
@@ -284,6 +482,9 @@ fn begin_in(place: &Place) -> io::Result<Run> {
     manifest.sync_all()?;
     folder.sync_all()?;
     open_folder(&folder_of(&place.path), 0)?.sync_all()?;
+    if has_more_than(&place.path, 1)? {
+        return Err(io::Error::other("something was put in it just now. Only its new file `manifest` is from lastcopy"));
+    }
     Ok(Run {
         path: place.path.clone(),
         device: place.device,
@@ -295,6 +496,20 @@ fn begin_in(place: &Place) -> io::Result<Run> {
         not_moved: Vec::new(),
         stopped: None,
     })
+}
+
+#[partial]
+#[unconfined]
+fn has_more_than(folder: &[u8], most: usize) -> io::Result<bool> {
+    let mut count = 0;
+    for entry in fs::read_dir(to_os(folder))? {
+        let _entry = entry?;
+        count += 1;
+        if count > most {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // ---- Moving files in
@@ -833,6 +1048,17 @@ fn restore_one(path: &[u8], folder: &File, line: Line, restored: &mut Restored) 
     }
 
     let name = &line.path[name_start(&line.path)..];
+    // An emptied folder can have become a quarantine since. A file that is put there would be deleted with it.
+    if let Ok(Some((place, Kind::Quarantine))) = quarantine_around(&folder_of(&line.path)) {
+        let why = format!(
+            "its folder is now in the quarantine folder {}. Restore that one first, and move it away. The file is \
+             still in quarantine as {}",
+            shown(&place),
+            line.number,
+        );
+        restored.problems.push((line.path, why));
+        return;
+    }
     let parent = match open_folder(&folder_of(&line.path), 0) {
         Ok(parent) => parent,
         Err(error) => {

@@ -1,7 +1,7 @@
 """Tests of quarantine and restore, for CI only.   quarantine_tests.py PROGRAM WORK_FOLDER"""
 import concurrent.futures, errno, fcntl, hashlib, json, os, random, re, shutil, stat, subprocess, sys, time
 
-from scan_tests import PROGRAM, check_claim, path_of, run, run_all, snapshot, write
+from scan_tests import PROGRAM, check_claim, path_of, run, run_all, scan, snapshot, write
 
 TESTS = []
 HEADER_LINES = 4
@@ -235,7 +235,8 @@ def new_file_with_a_larger_inode(path, than):
         os.remove(it)
 
 
-def an_old_quarantine(d, quarantined_is_smaller):
+def old_quarantine(d, quarantined_is_smaller=True):
+    """all/photos has one picture, and all/old/1 is a copy that was moved into quarantine."""
     for it in "ab":
         write(f"{d}/all/photos/{it}", b"the only picture")
     run("--quarantine", f"{d}/all/old", f"{d}/all/photos")
@@ -244,13 +245,28 @@ def an_old_quarantine(d, quarantined_is_smaller):
     if quarantined_is_smaller:
         new_file_with_a_larger_inode(kept, os.stat(inside).st_ino)
     assert (os.stat(inside).st_ino < os.stat(kept).st_ino) is quarantined_is_smaller
+    return kept
+
+
+def second_run(d, kept, status=0):
+    """Scans everything, the old quarantine too, and moves what it can into a second one."""
     before = tree(f"{d}/all")
     done = subprocess.run([PROGRAM, "--json", "--quarantine", f"{d}/new", f"{d}/all"], capture_output=True)
-    left = contents_outside(d, {f"{d}/all/old", f"{d}/new"})
-    assert digest(kept) in left if os.path.exists(kept) else False, \
+    assert os.path.exists(kept), \
         f"THE LAST COPY IS IN QUARANTINE: photos has {os.listdir(f'{d}/all/photos')}, new has {os.listdir(f'{d}/new')}"
     assert tree(f"{d}/all") == before, f"THE OLD QUARANTINE CHANGED: it has {os.listdir(f'{d}/all/old')}"
+    assert done.returncode == status and not os.path.exists(f"{d}/new"), (done, os.listdir(d))
     return json.loads(done.stdout)
+
+
+def skipped_quarantines(report, d):
+    return [os.path.relpath(it["path"], d) for it in report["skipped"] if "quarantine folder of lastcopy" in it["reason"]]
+
+
+def an_old_quarantine(d, quarantined_is_smaller):
+    report = second_run(d, old_quarantine(d, quarantined_is_smaller))
+    assert skipped_quarantines(report, d) == ["all/old"] and report["sets"] == [] and report["files_looked_at"] == 1
+    assert skipped_quarantines(scan(f"{d}/all"), d) == ["all/old"]
 
 
 @test
@@ -261,6 +277,299 @@ def an_old_quarantine_with_a_larger_id(d):
 @test
 def an_old_quarantine_with_a_smaller_id(d):
     an_old_quarantine(d, True)
+
+
+@test
+def nested_quarantines(d):
+    kept = old_quarantine(d)
+    for it in "xy":
+        write(f"{d}/notes/{it}", b"note")
+    run("--quarantine", f"{d}/two", f"{d}/notes")
+    os.rename(f"{d}/two", f"{d}/all/old/two")
+    assert skipped_quarantines(second_run(d, kept), d) == ["all/old"]
+    os.makedirs(f"{d}/all/deep/er")
+    os.rename(f"{d}/all/old", f"{d}/all/deep/er/old")
+    assert skipped_quarantines(second_run(d, kept), d) == ["all/deep/er/old"]
+    # A new one can't be made in an old one, since they would be deleted together.
+    write(f"{d}/more/x", b"more")
+    write(f"{d}/more/y", b"more")
+    os.mkdir(f"{d}/all/deep/er/old/empty")
+    for place in ("new", "empty", "two/new", "empty/new"):
+        done = run("--quarantine", f"{d}/all/deep/er/old/{place}", f"{d}/more", status=2)
+        assert b"is a quarantine folder already" in done.stderr, done
+    assert sorted(os.listdir(f"{d}/more")) == ["x", "y"]
+
+
+@test
+def a_scan_that_starts_in_a_quarantine(d):
+    kept = old_quarantine(d)
+    old = f"{d}/all/old"
+    write(f"{old}/sub/dir/file", b"the only picture")
+    os.symlink("all", f"{d}/alias")
+    before = snapshot(d)
+    for root, cwd in ((old, None), (f"{old}/", None), (f"{old}/1", None), (f"{old}/manifest", None),
+                      (f"{old}/sub", None), (f"{old}/sub/dir/file", None), (f"{d}/alias/old", None),
+                      (f"{d}/alias/old/sub", None), (".", old), ("..", f"{old}/sub"), ("sub", old), ("1", old)):
+        for words in ([root], [os.path.dirname(kept), root], ["--quarantine", f"{d}/new", os.path.dirname(kept), root]):
+            done = subprocess.run([PROGRAM, "--json", *words], cwd=cwd, capture_output=True)
+            assert done.returncode == 2 and b"can't be scanned" in done.stderr and b"is a quarantine folder" in done.stderr
+            assert not done.stdout and snapshot(d) == before, (words, done)
+
+
+def damaged(name, status, damage):
+    """The old quarantine's manifest is damaged, and what is in it still doesn't count as a copy."""
+    def body(d):
+        kept = old_quarantine(d)
+        path = f"{d}/all/old/manifest"
+        write(path, damage(open(path, "rb").read()))
+        report = second_run(d, kept, status)
+        assert report["sets"] == []
+        if status == 0:
+            assert skipped_quarantines(report, d) == ["all/old"]
+        else:
+            assert "may be a quarantine folder" in report["errors"][0]["error"], report
+    body.__name__ = f"damaged_manifest_{name}"
+    test(body)
+
+
+damaged("first_letter", 0, lambda data: b"L" + data[1:])
+damaged("no_first_line", 0, lambda data: data.split(b"\n", 1)[1])
+damaged("only_first_line", 0, lambda data: data.split(b"\n", 1)[0])
+damaged("only_file_lines", 0, lambda data: b"\n".join(data.split(b"\n")[HEADER_LINES:]))
+damaged("only_a_comment", 0, lambda data: b"#" * 700 + b"\n" + data.split(b"\n")[1] + b"\n")
+damaged("windows_editor", 0, lambda data: b"\xef\xbb\xbf" + data.replace(b"\n", b"\r\n"))
+damaged("zeros_then_a_line", 0, lambda data: b"\0" * 200 + b"\n" + data.split(b"\n")[HEADER_LINES] + b"\n")
+damaged("a_later_version", 0, lambda data: b"lastcopy quarantine 27\nnothing that this version knows\n")
+damaged("empty", 1, lambda data: b"")
+damaged("cut_in_the_first_line", 1, lambda data: data[:9])
+damaged("all_zeros", 1, lambda data: b"\0" * len(data))
+
+
+def unreadable(name, spoil, before=()):
+    def body(d):
+        kept = old_quarantine(d)
+        path = f"{d}/all/old/manifest"
+        spoil(path)
+        left = sorted(os.listdir(f"{d}/all/old"))
+        done = subprocess.run([*before, PROGRAM, "--json", "--quarantine", f"{d}/new", f"{d}/all"], capture_output=True)
+        assert os.path.exists(kept) and not os.path.exists(f"{d}/new") and done.returncode == 1, done
+        [error] = json.loads(done.stdout)["errors"]
+        assert error["path"] == f"{d}/all/old" and "may be a quarantine folder" in error["error"], error
+        print("   ", error["error"])
+        # As a root, it is left out too, and the other root is still scanned.
+        words = [f"{d}/all/old/1", f"{d}/all/photos"]
+        done = subprocess.run([*before, PROGRAM, "--json", *words], capture_output=True)
+        report = json.loads(done.stdout)
+        assert done.returncode == 1 and report["files_looked_at"] == 1 and len(report["errors"]) == 1, done
+        assert sorted(os.listdir(f"{d}/all/old")) == left
+    body.__name__ = f"unreadable_manifest_{name}"
+    test(body)
+
+
+def by_a_pipe(path):
+    os.remove(path)
+    os.mkfifo(path)
+
+
+unreadable("no_permission", lambda path: os.chmod(path, 0))
+unreadable("symbolic_link", lambda path: (os.rename(path, f"{path}.old"), os.symlink("manifest.old", path)))
+unreadable("dangling_link", lambda path: (os.remove(path), os.symlink("gone", path)))
+unreadable("pipe", by_a_pipe)
+unreadable("disk_error", lambda path: None,
+           ["strace", "-qq", "-o", "/dev/null", "-e", "trace=read", "-e", "inject=read:error=EIO:when=1"])
+
+
+@test
+def an_empty_quarantine(d):
+    """Everything was put back, and the folder with its manifest is still there."""
+    write(f"{d}/all/photos/a", b"picture")
+    write(f"{d}/all/photos/b", b"picture")
+    run("--quarantine", f"{d}/all/old", f"{d}/all/photos")
+    run("--restore", f"{d}/all/old")
+    assert os.listdir(f"{d}/all/old") == ["manifest"]
+    report = scan(f"{d}/all")
+    assert skipped_quarantines(report, d) == ["all/old"] and report["could_be_removed"] == 1
+    # Someone puts a file of their own there. It is still left alone, and the report says that the folder is.
+    write(f"{d}/all/old/mine", b"picture")
+    report = scan(f"{d}/all")
+    assert skipped_quarantines(report, d) == ["all/old"] and report["could_be_removed"] == 1
+    # One that was stopped before its manifest was whole has nothing in it, so it is scanned as any folder is.
+    os.remove(f"{d}/all/old/mine")
+    for start in (b"", b"lastcopy qu"):
+        write(f"{d}/all/old/manifest", start)
+        assert scan(f"{d}/all")["could_be_removed"] == 1
+    os.remove(f"{d}/all/old/manifest")
+    assert scan(f"{d}/all")["skipped"] == []
+
+
+@test
+def an_unrelated_manifest(d):
+    """An ordinary folder is still scanned, and its copies are moved."""
+    contents = {
+        "text": b"box 1: books\nbox 2: plates\n", "json": b'{"name": "app", "files": []}', "binary": bytes(range(256)) * 900,
+        "mentions": b"see lastcopy quarantine 1\n", "starts": b"lastcopy\n", "tabs": b"file\t1\tother\tend\n",
+        "blank_lines": b"\n\n\n"}
+    for name, data in contents.items():
+        write(f"{d}/{name}/in/manifest", data)
+        for it in "123":
+            write(f"{d}/{name}/in/{it}", b"copy")
+        report = scan(f"{d}/{name}/in")
+        assert report["could_be_removed"] == 2 and report["skipped"] == report["errors"] == [], (name, report)
+        assert len(quarantine(f"{d}/{name}")["quarantine"]["moved"]) == 2
+    for name in ("empty", "folder"):
+        write(f"{d}/{name}/in/manifest" + ("/inner" if name == "folder" else ""), b"")
+        for it in "xyz":
+            write(f"{d}/{name}/in/{it}", b"copy")
+        assert len(quarantine(f"{d}/{name}")["quarantine"]["moved"]) == 2
+    # The manifests themselves can be copies.
+    for it in "xy":
+        write(f"{d}/twice/in/{it}/manifest", b"box 1: books\n")
+    before = tree(f"{d}/twice/in")
+    assert len(quarantine(f"{d}/twice")["quarantine"]["moved"]) == 1
+    restore_and_check(f"{d}/twice", before)
+
+
+@test
+def without_its_manifest_it_is_an_ordinary_folder(d):
+    """NOT PROTECTED, as CLAIM.md says. If this ever fails, CLAIM.md has to change."""
+    old_quarantine(d)
+    os.rename(f"{d}/all/old/manifest", f"{d}/all/old/list")
+    report = scan(f"{d}/all")
+    assert report["sets"][0]["keep"][0]["path"] == f"{d}/all/old/1" and report["skipped"] == []
+
+
+@test
+def something_put_in_the_new_folder(d):
+    """An empty folder is chosen, and during the scan someone puts a file in it that would be deleted with the rest."""
+    for call in ("read", "fsync"):  # before the manifest is made, and just after
+        os.makedirs(f"{d}/{call}/q")
+        for it in "ab":
+            write(f"{d}/{call}/in/{it}", b"same")
+        before = tree(f"{d}/{call}/in")
+        error = pause(d, call, 1, lambda: write(f"{d}/{call}/q/mine", b"mine"),
+                      ["--quarantine", f"{d}/{call}/q", f"{d}/{call}/in"], 2)
+        assert "something was put in it" in error and "Nothing was moved" in error, error
+        assert tree(f"{d}/{call}/in") == before and open(f"{d}/{call}/q/mine", "rb").read() == b"mine"
+
+
+@test
+def a_restore_into_a_later_quarantine(d):
+    """The first run empties a folder, and the second one uses it as its quarantine."""
+    for it in "ab":
+        write(f"{d}/in/{it}/file", b"same")
+    before = tree(f"{d}/in")
+    [it] = quarantine(d)["quarantine"]["moved"]
+    emptied = os.path.dirname(it["path"])
+    for name in "xy":
+        write(f"{d}/other/{name}", b"other")
+    run("--quarantine", emptied, f"{d}/other")
+    done = restore(d, status=1)
+    assert "now in the quarantine folder" in done["problems"][0]["error"] and os.path.exists(f"{d}/q/1"), done
+    run("--restore", emptied)
+    os.rename(emptied, f"{d}/aside")
+    os.mkdir(emptied)
+    restore(d)
+    assert {path: facts[-1] for path, facts in tree(f"{d}/in").items() if len(facts) > 4} == {
+        path: facts[-1] for path, facts in before.items() if len(facts) > 4}
+
+
+def all_quarantines(top):
+    found = set()
+    for at, _, files in os.walk(top):
+        if "manifest" in files and open(f"{at}/manifest", "rb").read(20) == b"lastcopy quarantine ":
+            found.add(at)
+    return found
+
+
+@test
+def runs_at_the_same_time(d):
+    """Five runs on overlapping folders. Four have their quarantine inside what the fifth is scanning."""
+    moves = 0
+    for i in range(6):
+        top = f"{d}/{i}/all"
+        for folder in "abc":
+            for n in range(40):
+                write(f"{top}/{folder}/{n}", b"%d" % n * 500)
+        before = tree(top)
+        wanted = contents_outside(top, set())
+        jobs = [(f"{top}/q{n}", [f"{top}/{it}" for it in roots]) for n, roots in enumerate(("ab", "bc", "ca", "cba"))]
+        jobs.append((f"{d}/{i}/q", [top]))
+        slow = ["strace", "-qq", "-o", "/dev/null", "-e", "trace=renameat2", "-e", "inject=renameat2:delay_enter=2000"]
+        running = [subprocess.Popen([*(slow if n % 2 else []), PROGRAM, "--quarantine", q, *roots],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n, (q, roots) in enumerate(jobs)]
+        for it in running:
+            it.communicate(timeout=60)
+            assert it.returncode in (0, 1), it.returncode
+        quarantines = all_quarantines(f"{d}/{i}")
+        assert contents_outside(f"{d}/{i}", quarantines) == wanted, "THE LAST COPY IS IN QUARANTINE"
+        moves += sum(len(os.listdir(it)) - 1 for it in quarantines)
+        # A line for a file that another run took is only in place once that run is restored too.
+        for status in ((0, 1), (0,)):
+            for q in sorted(quarantines):
+                done = subprocess.run([PROGRAM, "--restore", q], capture_output=True)
+                assert done.returncode in status, done
+        now = {path: facts for path, facts in tree(top).items() if not re.match(rb"q\d", path)}
+        assert now == before
+    print(f"    {moves} moves in 6 rounds of 5 runs")
+    assert moves > 6 * 40
+
+
+def random_runs(seed):
+    """Quarantines, restores, new copies and renames in any order. Whenever all quarantine folders are deleted, a copy
+    of every content has to be left."""
+    def body(d):
+        chance = random.Random(seed)
+        folders = [f"{d}/all/{it}" for it in "abcd"]
+        for n in range(12):
+            for folder in chance.sample(folders, chance.randint(1, 4)):
+                write(f"{folder}/{n}", b"%d" % n * 100)
+        wanted = contents_outside(d, set())
+        moved, seen, skipped = 0, 0, 0
+
+        def outside():
+            quarantines = all_quarantines(d)
+            for at, inner, files in os.walk(f"{d}/all"):
+                inner[:] = [it for it in inner if os.path.join(at, it) not in quarantines]
+                yield from (os.path.join(at, it) for it in files)
+
+        for step in range(120):
+            quarantines = sorted(all_quarantines(d))
+            what = chance.choice(["quarantine"] * 4 + ["restore", "rewrite", "rewrite", "copy", "copy", "rename", "carry"])
+            some = sorted(outside())
+            if what == "quarantine":
+                q = f"{chance.choice([d, f'{d}/all', *folders])}/q{step}"
+                roots = chance.choice([[f"{d}/all"], chance.sample(folders, 2), chance.sample(folders, 3), [d]])
+                done = subprocess.run([PROGRAM, "--json", "--quarantine", q, *roots], capture_output=True)
+                assert done.returncode in (0, 1, 2), done
+                if done.returncode < 2:
+                    report = json.loads(done.stdout)
+                    moved += len(report["quarantine"]["moved"])
+                    skipped += len(skipped_quarantines(report, d))
+            elif what == "restore" and quarantines:
+                done = subprocess.run([PROGRAM, "--restore", chance.choice(quarantines)], capture_output=True)
+                assert done.returncode in (0, 1), done
+            elif what == "rewrite":
+                path = chance.choice(some)
+                replace(path, open(path, "rb").read())
+            elif what == "copy":
+                shutil.copyfile(chance.choice(some), f"{chance.choice(folders)}/c{step}")
+            elif what == "rename":
+                os.rename(chance.choice(some), f"{chance.choice(folders)}/r{step}")
+            elif what == "carry" and quarantines:
+                old, to = chance.choice(quarantines), chance.choice([d, *folders, *quarantines])
+                if to != old and not to.startswith(f"{old}/"):
+                    os.rename(old, f"{to}/k{step}")
+            seen += 1
+            left = contents_outside(d, all_quarantines(d))
+            assert wanted <= left, f"step {step}, {what}: {len(wanted - left)} LAST COPIES ARE IN QUARANTINE"
+        print(f"    {seen} steps, {moved} moves, {skipped} old quarantines skipped, {len(all_quarantines(d))} at the end")
+        assert moved > 20 and skipped > 20
+    body.__name__ = f"random_runs_{seed}"
+    test(body)
+
+
+for seed in range(8):
+    random_runs(seed)
 
 
 # ---- Hard links
@@ -501,7 +810,7 @@ def pause(d, call, when, change, words, status):
     change()
     out, error = running.communicate(timeout=60)
     assert running.returncode == status, (running.returncode, out, error)
-    return json.loads(out)
+    return json.loads(out) if status < 2 else error.decode()
 
 
 def overwrite(path, data=b"X"):

@@ -12,7 +12,7 @@
 
 pub mod report;
 
-use crate::quarantine;
+use crate::quarantine::{self, Kind};
 use crate::{Decision, Entry, Listing, can_begin, plan_next, same_bytes};
 use report::{LeftOut, Planned, Problem, Report, Set, Skipped, Victim};
 use std::env;
@@ -138,7 +138,14 @@ pub fn run() -> u8 {
     };
 
     let mut report = Report::new(options.limit);
-    let files = find(&options.roots, &mut report);
+    let roots = match quarantine::scannable(&options.roots, &mut report) {
+        Ok(roots) => roots,
+        Err(message) => {
+            complain(&message);
+            return FAILED;
+        }
+    };
+    let files = find(&roots, &mut report);
     if let Err(message) = plan_all(&files, options.limit, &mut report) {
         complain(&message);
         return FAILED;
@@ -422,21 +429,25 @@ fn list(folder: Folder, device: u64, files: &mut Vec<Found>, pending: &mut Vec<F
     };
 
     let mut seen = Vec::new();
+    let mut errors = Vec::new();
     for entry in entries {
         match entry {
             Ok(entry) => {
                 let path = joined(&folder.path, &entry.file_name().into_vec());
                 match entry.metadata() {
                     Ok(status) => seen.push((path, status)),
-                    Err(error) => report.errors.push(Problem { path, error: format!("{error}") }),
+                    Err(error) => errors.push(Problem { path, error: format!("{error}") }),
                 }
             }
-            Err(error) => report.errors.push(Problem {
+            Err(error) => errors.push(Problem {
                 path: folder.path.clone(),
                 error: format!("only part of this folder could be listed: {error}"),
             }),
         }
     }
+
+    // This has to come after the list, and before the check that it is still the same folder.
+    let kind = quarantine::kind_of(&folder.path);
 
     // `read_dir` would follow a link that took the folder's place.
     let is_same = match fs::symlink_metadata(to_os(&folder.path)) {
@@ -447,6 +458,22 @@ fn list(folder: Folder, device: u64, files: &mut Vec<Found>, pending: &mut Vec<F
         let error = String::from("this folder was replaced while it was being listed, so nothing in it was used");
         report.errors.push(Problem { path: folder.path, error });
         return;
+    }
+    match kind {
+        Kind::Ordinary => {}
+        Kind::Quarantine => {
+            let reason = "a quarantine folder of lastcopy, so nothing in it was used";
+            report.skipped.push(Skipped { path: folder.path, reason });
+            return;
+        }
+        Kind::Unclear(why) => {
+            let error = format!("nothing in this folder was used, since it may be a quarantine folder: {why}");
+            report.errors.push(Problem { path: folder.path, error });
+            return;
+        }
+    }
+    for it in errors {
+        report.errors.push(it);
     }
     for (path, status) in seen {
         visit(path, folder.identity, &status, device, files, pending, report);
