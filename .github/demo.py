@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 program, output = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 PLACE = "/tmp/demo"
-COLUMNS, ROWS, SIZE = 88, 12, 15
+COLUMNS, ROWS, SIZE = 94, 12, 15
 BACK, TEXT, PROMPT, COMMAND, GOOD = "#11151c", "#c9d1d9", "#7ee787", "#ffffff", "#a5d6ff"
 
 font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", SIZE)
