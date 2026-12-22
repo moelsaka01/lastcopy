@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+use crate::Decision;
 use crate::scan::Found;
 
 pub struct Problem {
@@ -37,8 +38,19 @@ pub struct Set {
     pub victims: Vec<Victim>,
 }
 
+/// The plan of one group, for quarantine. `members[i]` is the file that `decisions[i]` is about, and `partners[i]` is
+/// the entry that is kept for it.
+pub struct Planned {
+    pub members: Vec<usize>,
+    pub partners: Vec<usize>,
+    pub decisions: Vec<Decision>,
+}
+
 pub struct Report {
     limit: u64,
+    pub planned: Vec<Planned>,
+    /// It stays true without `--quarantine`.
+    pub is_all_moved: bool,
     pub sets: Vec<Set>,
     pub left_out: Vec<LeftOut>,
     pub errors: Vec<Problem>,
@@ -51,6 +63,8 @@ impl Report {
     pub fn new(limit: u64) -> Report {
         Report {
             limit,
+            planned: Vec::new(),
+            is_all_moved: true,
             sets: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
@@ -61,7 +75,7 @@ impl Report {
 
     #[partial]
     pub fn is_complete(&self) -> bool {
-        self.left_out.is_empty() && self.errors.is_empty()
+        self.left_out.is_empty() && self.errors.is_empty() && self.is_all_moved
     }
 
     #[partial]
@@ -85,8 +99,8 @@ impl Report {
     }
 
     #[partial]
-    pub fn to_text(&self, files: &[Found]) -> String {
-        let mut out = String::from("This is only a plan. Nothing was deleted, moved or changed.\n");
+    pub fn to_text(&self, files: &[Found], heading: &str) -> String {
+        let mut out = String::from(heading);
         for set in &self.sets {
             out.push_str(&format!("\nIdentical files of {} bytes\n", set.size));
             for &file in &set.keep {
@@ -140,14 +154,15 @@ impl Report {
             self.removable(),
             self.freed(),
         ));
-        if !self.is_complete() {
+        if !(self.left_out.is_empty() && self.errors.is_empty()) {
             out.push_str("This plan is incomplete: see what was left out or could not be read.\n");
         }
         out
     }
 
+    /// `more` is what quarantine adds, starting with a comma.
     #[partial]
-    pub fn to_json(&self, files: &[Found]) -> String {
+    pub fn to_json(&self, files: &[Found], more: &str) -> String {
         let mut out = String::from("{\"nothing_was_deleted\":true,");
         out.push_str(&format!("\"complete\":{},\"memory_limit\":{},", self.is_complete(), self.limit));
         out.push_str(&format!("\"files_looked_at\":{},", self.counted()));
@@ -189,7 +204,7 @@ impl Report {
             out.push_str(&format!("{comma}{{{},\"reason\":{}}}", path_fields(&skipped.path), quoted(skipped.reason)));
             comma = ",";
         }
-        out.push_str("]}\n");
+        out.push_str(&format!("]{more}}}\n"));
         out
     }
 
@@ -220,7 +235,7 @@ fn push_paths(out: &mut String, files: &[Found], paths: &[usize]) {
 
 /// A path may be any bytes. If it isn't UTF-8, `path` is only for reading, and `path_hex` has the bytes.
 #[partial]
-fn path_fields(path: &[u8]) -> String {
+pub fn path_fields(path: &[u8]) -> String {
     let mut fields = format!("\"path\":{}", quoted(&String::from_utf8_lossy(path)));
     if std::str::from_utf8(path).is_err() {
         fields.push_str(",\"path_hex\":\"");
@@ -233,7 +248,7 @@ fn path_fields(path: &[u8]) -> String {
 }
 
 #[partial]
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         if c == '"' || c == '\\' {

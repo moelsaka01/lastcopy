@@ -4,15 +4,17 @@
 //! size or a byte wrong, the claim is about the wrong list. Rattle does check that this code has no undefined
 //! behavior, as it does for every function of a proved program. That isn't a claim that it is right.
 //!
-//! It is read-only: `open_to_read` is the only place that opens a file. No code here can write to, delete, move,
-//! rename or create one. CI checks that against the system calls that the program makes.
+//! Everything in this file is read-only: `open_to_read` is the only place here that opens a file. Without
+//! `--quarantine` or `--restore`, that is all that runs, and CI checks the system calls that the program then makes.
+//! What moves files is in `quarantine.rt`.
 
 #![dialect(Rust)]
 
-mod report;
+pub mod report;
 
+use crate::quarantine;
 use crate::{Decision, Entry, Listing, can_begin, plan_next, same_bytes};
-use report::{LeftOut, Problem, Report, Set, Skipped, Victim};
+use report::{LeftOut, Planned, Problem, Report, Set, Skipped, Victim};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -25,46 +27,56 @@ const O_NOFOLLOW: i32 = 0o400000;
 /// Linux's error for opening a symbolic link with `O_NOFOLLOW`.
 const ELOOP: i32 = 40;
 
+/// For an entry that quarantine leaves alone.
+pub const NO_PARTNER: usize = usize::MAX;
+
 const USUAL_LIMIT: u64 = 1024 * 1024 * 1024;
 
-const COMPLETE: u8 = 0;
-const INCOMPLETE: u8 = 1;
-const FAILED: u8 = 2;
+pub const COMPLETE: u8 = 0;
+pub const INCOMPLETE: u8 = 1;
+pub const FAILED: u8 = 2;
 
-const USAGE: &str = "usage: lastcopy [--json] [--memory-limit SIZE] FOLDER...
+const USAGE: &str = "usage: lastcopy [--json] [--memory-limit SIZE] [--quarantine NEW_FOLDER] FOLDER...
+       lastcopy [--json] --restore QUARANTINE_FOLDER
 
-Finds files with identical bytes, and says which could be removed. It only reads: it never deletes, moves, renames
-or changes a file, and it has no option that does.
+Finds files with identical bytes, and says which could be removed. It never deletes a file, and has no option that
+does. Unless you ask for --quarantine or --restore, it only reads.
 
-  --json               print one JSON object
-  --memory-limit SIZE  hold at most this many bytes of file contents at once, as 500M or 2G (default: 1G)
-  --self-test          run the planner on a small built-in sample
+  --json                 print one JSON object
+  --memory-limit SIZE    hold at most this many bytes of file contents at once, as 500M or 2G (default: 1G)
+  --quarantine FOLDER    move the extra copies into this folder, which has to be new or empty, on the same file
+                         system, and outside every folder that is scanned. This frees no space until you delete
+                         that folder yourself
+  --restore FOLDER       move everything in a quarantine folder back to where it was. It never overwrites a file
+  --self-test            run the planner on a small built-in sample
 
-It exits with 0 if it looked at everything, 1 if something was left out, and 2 if it failed.
+It exits with 0 if it did everything, 1 if something was left out, and 2 if it failed.
 ";
 
 struct Options {
     json: bool,
     limit: u64,
+    quarantine: Option<Vec<u8>>,
+    restore: Option<Vec<u8>>,
     roots: Vec<Vec<u8>>,
 }
 
 /// What `stat` says of a file. If any of it differs later, the file changed.
 pub struct Stamp {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified: (i64, i64),
+    pub changed: (i64, i64),
 }
 
 pub struct Found {
     pub path: Vec<u8>,
     /// The identity of the folder that it is in. With its name, that tells two links from one path given twice.
-    parent: u128,
-    stamp: Stamp,
+    pub parent: u128,
+    pub stamp: Stamp,
     /// How many names the file has, wherever they are.
-    links: u64,
+    pub links: u64,
 }
 
 struct Folder {
@@ -110,13 +122,48 @@ pub fn run() -> u8 {
         }
     };
 
+    if let Some(folder) = &options.restore {
+        return quarantine::restore(folder, options.json);
+    }
+    // This is checked before anything is read, and again when the folder is made.
+    let place = match &options.quarantine {
+        Some(folder) => match quarantine::choose(folder, &options.roots) {
+            Ok(place) => Some(place),
+            Err(message) => {
+                complain(&message);
+                return FAILED;
+            }
+        },
+        None => None,
+    };
+
     let mut report = Report::new(options.limit);
     let files = find(&options.roots, &mut report);
     if let Err(message) = plan_all(&files, options.limit, &mut report) {
         complain(&message);
         return FAILED;
     }
-    let text = if options.json { report.to_json(&files) } else { report.to_text(&files) };
+    let text = match place {
+        Some(place) => {
+            let moves = match quarantine::carry_out(place, &files, &report) {
+                Ok(moves) => moves,
+                Err(message) => {
+                    complain(&message);
+                    return FAILED;
+                }
+            };
+            report.is_all_moved = moves.is_complete();
+            if options.json {
+                report.to_json(&files, &moves.to_json(&files))
+            } else {
+                let mut text = report.to_text(&files, "This is the plan. What was moved is at the end.\n");
+                text.push_str(&moves.to_text(&files));
+                text
+            }
+        }
+        None if options.json => report.to_json(&files, ""),
+        None => report.to_text(&files, "This is only a plan. Nothing was deleted, moved or changed.\n"),
+    };
     if !print(&text) {
         return FAILED;
     }
@@ -132,8 +179,11 @@ fn is(word: &[u8], text: &str) -> bool {
 
 #[partial]
 fn parse(arguments: Vec<Vec<u8>>) -> Result<Options, String> {
-    let mut options = Options { json: false, limit: USUAL_LIMIT, roots: Vec::new() };
+    let mut options =
+        Options { json: false, limit: USUAL_LIMIT, quarantine: None, restore: None, roots: Vec::new() };
     let mut takes_limit = false;
+    let mut takes_quarantine = false;
+    let mut takes_restore = false;
     let mut only_paths = false;
     for word in arguments {
         if takes_limit {
@@ -142,12 +192,30 @@ fn parse(arguments: Vec<Vec<u8>>) -> Result<Options, String> {
                 Some(limit) => limit,
                 None => return Err(String::from("lastcopy: the memory limit has to be a size, such as 500M\n")),
             };
+        } else if takes_quarantine || takes_restore {
+            if word.is_empty() || word[0] == b'-' {
+                return Err(String::from("lastcopy: --quarantine and --restore need a folder. Write ./-name for -name\n"));
+            }
+            if options.quarantine.is_some() || options.restore.is_some() {
+                return Err(String::from("lastcopy: name one quarantine folder\n"));
+            }
+            if takes_quarantine {
+                options.quarantine = Some(without_last_slashes(word));
+            } else {
+                options.restore = Some(without_last_slashes(word));
+            }
+            takes_quarantine = false;
+            takes_restore = false;
         } else if !only_paths && is(&word, "--") {
             only_paths = true;
         } else if !only_paths && is(&word, "--json") {
             options.json = true;
         } else if !only_paths && is(&word, "--memory-limit") {
             takes_limit = true;
+        } else if !only_paths && is(&word, "--quarantine") {
+            takes_quarantine = true;
+        } else if !only_paths && is(&word, "--restore") {
+            takes_restore = true;
         } else if !only_paths && !word.is_empty() && word[0] == b'-' {
             return Err(format!("lastcopy: unknown option {}\n", report::shown(&word)));
         } else if word.is_empty() {
@@ -159,6 +227,15 @@ fn parse(arguments: Vec<Vec<u8>>) -> Result<Options, String> {
     if takes_limit {
         return Err(String::from("lastcopy: --memory-limit needs a size\n"));
     }
+    if takes_quarantine || takes_restore {
+        return Err(String::from("lastcopy: --quarantine and --restore need a folder\n"));
+    }
+    if options.restore.is_some() {
+        if !options.roots.is_empty() {
+            return Err(String::from("lastcopy: --restore takes only the quarantine folder\n"));
+        }
+        return Ok(options);
+    }
     if options.roots.is_empty() {
         return Err(String::from("lastcopy: name at least one folder\n"));
     }
@@ -167,7 +244,7 @@ fn parse(arguments: Vec<Vec<u8>>) -> Result<Options, String> {
 
 /// Linux follows a link that has a slash after it.
 #[partial]
-fn without_last_slashes(mut path: Vec<u8>) -> Vec<u8> {
+pub fn without_last_slashes(mut path: Vec<u8>) -> Vec<u8> {
     while path.len() > 1 && path[path.len() - 1] == b'/' {
         let _slash = path.pop();
     }
@@ -203,7 +280,7 @@ fn size_of(word: &[u8]) -> Option<u64> {
 
 #[partial]
 #[unconfined]
-fn print(text: &str) -> bool {
+pub fn print(text: &str) -> bool {
     let mut out = io::stdout();
     if out.write_all(text.as_bytes()).is_err() {
         return false;
@@ -213,14 +290,14 @@ fn print(text: &str) -> bool {
 
 #[partial]
 #[unconfined]
-fn complain(text: &str) {
+pub fn complain(text: &str) {
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
 // ---- Finding files. Symbolic links aren't followed, and each root stays on its own file system.
 
 #[partial]
-fn to_os(path: &[u8]) -> OsString {
+pub fn to_os(path: &[u8]) -> OsString {
     OsString::from_vec(path.to_vec())
 }
 
@@ -230,12 +307,12 @@ fn identity(device: u64, inode: u64) -> u128 {
 }
 
 #[partial]
-fn identity_of(status: &Metadata) -> u128 {
+pub fn identity_of(status: &Metadata) -> u128 {
     identity(status.dev(), status.ino())
 }
 
 #[partial]
-fn stamp_of(status: &Metadata) -> Stamp {
+pub fn stamp_of(status: &Metadata) -> Stamp {
     Stamp {
         device: status.dev(),
         inode: status.ino(),
@@ -272,21 +349,25 @@ fn find(roots: &[Vec<u8>], report: &mut Report) -> Vec<Found> {
 #[partial]
 #[unconfined]
 fn folder_around(root: &[u8]) -> u128 {
-    let start = name_start(root);
-    let folder = if start == 0 {
-        String::from(".").into_bytes()
-    } else {
-        without_last_slashes(root[..start].to_vec())
-    };
-    match fs::metadata(to_os(&folder)) {
+    match fs::metadata(to_os(&folder_of(root))) {
         Ok(status) => identity_of(&status),
         Err(_) => 0,
     }
 }
 
+/// The path of the folder that a path is in.
+#[partial]
+pub fn folder_of(path: &[u8]) -> Vec<u8> {
+    let start = name_start(path);
+    if start == 0 {
+        return String::from(".").into_bytes();
+    }
+    without_last_slashes(path[..start].to_vec())
+}
+
 /// Where the last part of a path starts.
 #[partial]
-fn name_start(path: &[u8]) -> usize {
+pub fn name_start(path: &[u8]) -> usize {
     let mut start = path.len();
     while start > 0 && path[start - 1] != b'/' {
         start -= 1;
@@ -295,7 +376,7 @@ fn name_start(path: &[u8]) -> usize {
 }
 
 #[partial]
-fn joined(folder: &[u8], name: &[u8]) -> Vec<u8> {
+pub fn joined(folder: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = folder.to_vec();
     if path.len() > 0 && path[path.len() - 1] != b'/' {
         path.push(b'/');
@@ -375,7 +456,7 @@ fn list(folder: Folder, device: u64, files: &mut Vec<Found>, pending: &mut Vec<F
 // ---- Noticing changes
 
 #[partial]
-fn difference(before: &Stamp, after: &Stamp) -> Option<&'static str> {
+pub fn difference(before: &Stamp, after: &Stamp) -> Option<&'static str> {
     if before.device != after.device || before.inode != after.inode {
         return Some("it was replaced by another file");
     }
@@ -391,10 +472,10 @@ fn difference(before: &Stamp, after: &Stamp) -> Option<&'static str> {
     None
 }
 
-/// The only function that opens a file. If a named pipe took the file's place, it doesn't wait for a writer.
+/// The only function here that opens a file. If a named pipe took the file's place, it doesn't wait for a writer.
 #[partial]
 #[unconfined]
-fn open_to_read(path: &[u8]) -> io::Result<File> {
+pub fn open_to_read(path: &[u8]) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(to_os(path))
 }
 
@@ -613,14 +694,16 @@ fn plan_group(
             return Ok(bound);
         }
     };
-    explain(files, &entries, &used, &places, &decisions, size, report)?;
+    let partners = explain(files, &entries, &used, &places, &decisions, size, report)?;
+    report.planned.push(Planned { members: used, partners, decisions });
     Ok(size as usize)
 }
 
 // ---- Explaining a plan
 
 /// Finds which kept file has the bytes of each removed one. The plan promises that there is one, so it is an
-/// error if not.
+/// error if not. It gives the kept entry for each entry that quarantine may move, and `NO_PARTNER` for the others:
+/// what is kept, a path that is listed twice, and a file with a hard link that the scan didn't see.
 #[partial]
 fn explain(
     files: &[Found],
@@ -630,7 +713,8 @@ fn explain(
     decisions: &[Decision],
     size: u64,
     report: &mut Report,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
+    let mut partners = vec![NO_PARTNER; entries.len()];
     let mut is_done = vec![false; entries.len()];
     for k in 0..entries.len() {
         if is_done[k] || crate::removes(&decisions[k]) {
@@ -644,9 +728,9 @@ fn explain(
             }
             is_done[j] = true;
             if crate::removes(&decisions[j]) {
-                extra.push((places[j], used[j]));
+                extra.push((places[j], used[j], j));
             } else {
-                add_path(files, &mut keep, used[j]);
+                let _is_new = add_path(files, &mut keep, used[j]);
             }
         }
         if extra.is_empty() {
@@ -660,11 +744,19 @@ fn explain(
         while i < extra.len() {
             let place = extra[i].0;
             let mut paths = Vec::new();
+            let mut names = Vec::new();
             while i < extra.len() && extra[i].0 == place {
-                add_path(files, &mut paths, extra[i].1);
+                if add_path(files, &mut paths, extra[i].1) {
+                    names.push(extra[i].2);
+                }
                 i += 1;
             }
             let unseen = files[paths[0]].links.saturating_sub(paths.len() as u64);
+            if unseen == 0 {
+                for name in names {
+                    partners[name] = k;
+                }
+            }
             victims.push(Victim { paths, frees: if unseen == 0 { size } else { 0 }, unseen });
         }
         report.sets.push(Set { size, keep, victims });
@@ -675,18 +767,19 @@ fn explain(
             return Err(String::from("lastcopy: internal error: a file was removed with no kept copy\n"));
         }
     }
-    Ok(())
+    Ok(partners)
 }
 
-/// Adds a file's path, unless the same name in the same folder is there already.
+/// Adds a file's path, unless the same name in the same folder is there already. It says whether it did.
 #[partial]
-fn add_path(files: &[Found], paths: &mut Vec<usize>, file: usize) {
+fn add_path(files: &[Found], paths: &mut Vec<usize>, file: usize) -> bool {
     let path = &files[file].path;
     for &other in paths.iter() {
         let there = &files[other].path;
         if files[other].parent == files[file].parent && there[name_start(there)..] == path[name_start(path)..] {
-            return;
+            return false;
         }
     }
     paths.push(file);
+    true
 }

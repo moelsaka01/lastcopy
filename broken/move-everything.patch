@@ -1,0 +1,11 @@
+--- a/lastcopy/src/main.rt
++++ b1/lastcopy/src/main.rt
+@@ -309,7 +309,7 @@
+     if marked {
+         return true;
+     }
+-    false
++    true // BROKEN ON PURPOSE: files that aren't marked go too
+ }
+ 
+ fn is_kept(decisions: &[Decision], i: usize) -> bool

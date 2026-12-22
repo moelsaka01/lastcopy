@@ -8,5 +8,6 @@ pub mod Keeping
 pub mod Claim
 pub mod Grouping
 pub mod Groups
+pub mod Moving
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

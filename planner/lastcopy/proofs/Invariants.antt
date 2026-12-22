@@ -3,8 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.lastcopy.crate.given use
     can_begin-given, contradicted-given, contradictory-given, has_better_twin-given, has_stray-given, plan-given,
-    same_bytes-given
-from Rattle.lastcopy.specs use Agrees, At, Better, Decided, Fits
+    same_bytes-given, terminated-given
+from Rattle.lastcopy.specs use Agrees, At, Better, Decided, Fits, NoZero
 from Rattle.lastcopy.types use Entry, Listing
 from RattleGenerated.Prelude use length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
@@ -64,4 +64,10 @@ abbrev pub has_stray {𝓁} : has_stray-given {𝓁, _}
 has_stray = record {
   loop-i = λ now. (k : ℕ) (f : Entry) → k < now.i → At now.group.now k f → Fits now.index.now now.size f;
   loop-i-measure = λ now. length now.group - now.i;
+}
+
+abbrev pub terminated {𝓁} : terminated-given {𝓁, _}
+terminated = record {
+  loop-i = λ now. (length now.string ≡ now.i) × (now.i ≤ length now.name.now) × (NoZero now.string);
+  loop-i-measure = λ now. length now.name - now.i;
 }

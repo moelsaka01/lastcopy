@@ -85,6 +85,21 @@ Steps index bound (group ∷ groups) (decisions ∷ plans) =
 abbrev pub Claim : List Entry → List Decision → Type 0
 Claim entries decisions = (Safe entries decisions) × (OneKept entries decisions)
 
+-- ---- The claim for moving files. `move_out` requires both of these, for the file that it moves and for the one that
+-- it is compared with.
+
+abbrev pub Marked : List Decision → ℕ → Type 0
+Marked decisions i = At decisions i Remove
+
+abbrev pub Stays : List Decision → ℕ → Type 0
+Stays decisions i = At decisions i Keep
+
+-- What a system call takes as a string. This is Rattle's own definition.
+pub from Rattle.std.specs.System.Linux use is_string
+
+abbrev pub NoZero : List ℕ → Type 0
+NoZero bytes = (k byte : ℕ) → At bytes k byte → 0 < byte
+
 -- ---- Used between `plan` and the functions that it calls
 
 abbrev pub Agrees : List Entry → Entry → Type 0

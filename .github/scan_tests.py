@@ -464,15 +464,22 @@ def attempt(function):
         return function.__name__, "".join(traceback.format_exception(error))[-3000:]
 
 
-os.makedirs(WORK)
-failures = 0
-others = [it for it in TESTS if it is not empty_and_special_files]
-empty_and_special_files_result = attempt(empty_and_special_files)  # it changes the working folder
-with concurrent.futures.ThreadPoolExecutor(6) as pool:
-    for name, problem in [empty_and_special_files_result, *pool.map(attempt, others)]:
-        print("FAILED" if problem else "ok    ", name)
-        if problem:
-            failures += 1
-            print(problem)
-print(f"{len(TESTS) - failures} of {len(TESTS)} passed")
-sys.exit(1 if failures else 0)
+def run_all(tests, workers=6):
+    """Runs the tests at the same time, except that one which changes the working folder goes first."""
+    os.makedirs(WORK)
+    failures = 0
+    first = [it for it in tests if it is empty_and_special_files]
+    others = [it for it in tests if it is not empty_and_special_files]
+    results = [attempt(it) for it in first]
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        for name, problem in [*results, *pool.map(attempt, others)]:
+            print("FAILED" if problem else "ok    ", name)
+            if problem:
+                failures += 1
+                print(problem)
+    print(f"{len(tests) - failures} of {len(tests)} passed")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    run_all(TESTS)

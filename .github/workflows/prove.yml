@@ -55,17 +55,16 @@ jobs:
             echo "the verdict lists axioms"; cat ~/.cache/rattleup/lastcopy-*/*.axioms; exit 1
           fi
           echo "PROVED, with no axioms"
-      - name: No code that could change a file, and one place that opens them
-        run: |
-          code=$(cat planner/lastcopy/src/main.rt planner/lastcopy/src/scan.rt planner/lastcopy/src/scan/*.rt \
-            | grep -vE '^ *//|^#!\[targets|it never deletes, moves, renames$')
-          ! grep -nE '\b(remove_|rename|create|truncate|append\(|write\((true|&|to_|p)|set_|hard_link|copy\(|linux|intrinsics|chown|chmod|symlink\()' <<< "$code"
-          test "$(grep -cE '\.open\(|File::' <<< "$code")" = 1
+      - name: One place that renames, one that creates a file, and none that deletes
+        run: bash .github/source_check.sh
       - name: Test the scanner on real files
         id: tests
         run: |
           command -v strace || { sudo apt-get update -qq; sudo apt-get install -qqy strace; }
           python3 .github/scan_tests.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/tests"
+      - name: Test quarantine and restore on real files
+        if: always() && steps.planner.outcome == 'success'
+        run: python3 .github/quarantine_tests.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/moves"
       - name: Speed on 1,000 generated files
         run: python3 .github/speed.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/speed"
       - name: "Broken on purpose: a planner that removes every copy"
@@ -77,6 +76,9 @@ jobs:
       - name: "Broken on purpose: groups whose sizes aren't checked"
         if: always() && steps.width.outcome == 'success'
         run: bash .github/broken.sh any-size 14 returns
+      - name: "Broken on purpose: moving files that the plan didn't mark"
+        if: always() && steps.width.outcome == 'success'
+        run: bash .github/broken.sh move-everything 0 is_marked-returns
       - name: "Broken on purpose: a false lemma that no goal uses"
         if: always() && steps.width.outcome == 'success'
         run: |

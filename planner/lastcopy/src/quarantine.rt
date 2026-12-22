@@ -1,0 +1,974 @@
+//! UNPROVED. Nothing here is proved to do what its comments say, except that `move_out` is only called for a file that
+//! the plan marked `Remove`, together with one that it marked `Keep`.
+//!
+//! It moves files into a quarantine folder and back. No code here deletes, copies or overwrites a file. `rename_new`
+//! is the only function that renames, and Linux refuses that rename if the new name is taken. If it can't be done that
+//! way, the file stays where it is.
+//!
+//! A quarantine folder holds `manifest`, a text file, and the moved files, named 1, 2, 3 and so on. A file's line in the
+//! manifest is written and synced before the file is moved, so there is never a moved file without its line.
+
+#![dialect(Rust)]
+
+use crate::scan::report::{Report, path_fields, quoted, shown};
+use crate::scan::{
+    COMPLETE, FAILED, Found, INCOMPLETE, NO_PARTNER, Stamp, complain, difference, folder_of, identity_of, joined,
+    name_start, open_to_read, print, stamp_of, to_os,
+};
+use crate::{Decision, move_marked, terminated};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+const O_NOFOLLOW: i32 = 0o400000;
+const O_DIRECTORY: i32 = 0o200000;
+
+const RENAME_NOREPLACE: u32 = 1;
+
+const INVALID: i32 = 22;
+
+const STEP: usize = 65536;
+
+const MANIFEST: &str = "manifest";
+
+/// The start of every manifest. A line is `file`, the name in this folder, the inode, the size, the modification time,
+/// the path that it came from and `end`, with a tab between them.
+const HEADER: &str = "lastcopy quarantine 1
+# Each line below is a file that was about to be moved here, with the path that it came from.
+# To put everything back: lastcopy --restore THIS_FOLDER
+# Keep this file for as long as you might want that. Nothing here is deleted for you.
+";
+
+/// Where a quarantine will be.
+pub struct Place {
+    /// Absolute, with no symbolic link in it.
+    path: Vec<u8>,
+    device: u64,
+    /// The folder's identity, if it is there already.
+    identity: Option<u128>,
+}
+
+struct Moved {
+    file: usize,
+    number: u64,
+    /// Why it should have been put back, if that failed.
+    trouble: Option<String>,
+}
+
+struct NotMoved {
+    file: usize,
+    why: String,
+}
+
+/// A quarantine that is being filled.
+pub struct Run {
+    path: Vec<u8>,
+    device: u64,
+    folder: File,
+    manifest: File,
+    next: u64,
+    /// The new stamp of each file that has more names, since moving one name changes the file's change time.
+    renewed: Vec<(u128, Stamp)>,
+    moved: Vec<Moved>,
+    not_moved: Vec<NotMoved>,
+    /// Why nothing more is moved.
+    stopped: Option<String>,
+}
+
+/// What came of a quarantine, for the report.
+pub struct Moves {
+    path: Vec<u8>,
+    moved: Vec<Moved>,
+    not_moved: Vec<NotMoved>,
+    stopped: Option<String>,
+    frees: u64,
+}
+
+#[partial]
+fn text(bytes: &str) -> Vec<u8> {
+    bytes.as_bytes().to_vec()
+}
+
+#[partial]
+fn copied(stamp: &Stamp) -> Stamp {
+    Stamp {
+        device: stamp.device,
+        inode: stamp.inode,
+        size: stamp.size,
+        modified: (stamp.modified.0, stamp.modified.1),
+        changed: (stamp.changed.0, stamp.changed.1),
+    }
+}
+
+#[partial]
+fn identity(stamp: &Stamp) -> u128 {
+    (stamp.device as u128) * 0x1_0000_0000_0000_0000 + stamp.inode as u128
+}
+
+/// The only function that renames. It never replaces a file: Linux checks that as part of the rename itself. If the
+/// file system can't do that, or the two folders are on different ones, this is an error and nothing has moved.
+#[partial]
+#[unconfined]
+fn rename_new(from: &File, old: &[u8], to: &File, new: &[u8]) -> io::Result<()> {
+    let old = match terminated(old) {
+        Some(name) => name,
+        None => return Err(io::Error::from_raw_os_error(INVALID)),
+    };
+    let new = match terminated(new) {
+        Some(name) => name,
+        None => return Err(io::Error::from_raw_os_error(INVALID)),
+    };
+    let from = from.as_raw_fd() as u32;
+    let to = to.as_raw_fd() as u32;
+    let answer = linux::renameat2(from, old.as_slice(), to, new.as_slice(), RENAME_NOREPLACE);
+    if answer < 0 {
+        return Err(io::Error::from_raw_os_error((0 - answer) as i32));
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn open_folder(path: &[u8], extra_flags: i32) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(O_DIRECTORY | extra_flags).open(to_os(path))
+}
+
+#[partial]
+#[unconfined]
+fn canonical(path: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(fs::canonicalize(to_os(path))?.into_os_string().into_vec())
+}
+
+// ---- Choosing the folder
+
+#[partial]
+fn refusal(folder: &[u8], why: &str) -> String {
+    format!("lastcopy: {} can't be the quarantine folder: {why}. Nothing was moved\n", shown(folder))
+}
+
+/// Refuses a folder that isn't new or empty, is on another file system than a scanned one, or is inside one.
+#[partial]
+#[unconfined]
+pub fn choose(folder: &[u8], roots: &[Vec<u8>]) -> Result<Place, String> {
+    let (path, existing, identity) = match fs::symlink_metadata(to_os(folder)) {
+        Ok(status) => {
+            if status.is_symlink() {
+                return Err(refusal(folder, "it is a symbolic link"));
+            }
+            if !status.is_dir() {
+                return Err(refusal(folder, "it is a file"));
+            }
+            match fs::read_dir(to_os(folder)) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Err(refusal(folder, "it isn't empty. Use a new folder each time"));
+                    }
+                }
+                Err(error) => return Err(refusal(folder, &format!("{error}"))),
+            }
+            match canonical(folder) {
+                Ok(path) => (path.clone(), path, Some(identity_of(&status))),
+                Err(error) => return Err(refusal(folder, &format!("{error}"))),
+            }
+        }
+        Err(error) => {
+            let name = &folder[name_start(folder)..];
+            if error.kind() != ErrorKind::NotFound || !is_name(name) {
+                return Err(refusal(folder, &format!("{error}")));
+            }
+            match canonical(&folder_of(folder)) {
+                Ok(around) => (joined(&around, name), around, None),
+                Err(error) => return Err(refusal(folder, &format!("the folder that it would be in: {error}"))),
+            }
+        }
+    };
+
+    let device = match fs::symlink_metadata(to_os(&existing)) {
+        Ok(status) => status.dev(),
+        Err(error) => return Err(refusal(folder, &format!("{error}"))),
+    };
+    let mut scanned = Vec::new();
+    for root in roots {
+        match fs::symlink_metadata(to_os(root)) {
+            Ok(status) => {
+                if status.dev() != device {
+                    let why = format!("it isn't on the same file system as {}", shown(root));
+                    return Err(refusal(folder, &why));
+                }
+                scanned.push(identity_of(&status));
+            }
+            Err(error) => return Err(refusal(folder, &format!("{} can't be checked: {error}", shown(root)))),
+        }
+    }
+
+    let mut around = existing;
+    loop {
+        match fs::symlink_metadata(to_os(&around)) {
+            Ok(status) => {
+                let here = identity_of(&status);
+                for &root in &scanned {
+                    if root == here {
+                        let why = format!("it is inside {}, which is being scanned", shown(&around));
+                        return Err(refusal(folder, &why));
+                    }
+                }
+            }
+            Err(error) => return Err(refusal(folder, &format!("{}: {error}", shown(&around)))),
+        }
+        if around.len() <= 1 {
+            break;
+        }
+        around = folder_of(&around);
+    }
+    Ok(Place { path, device, identity })
+}
+
+/// Whether this can be the name of a file.
+#[partial]
+fn is_name(name: &[u8]) -> bool {
+    if name.is_empty() || name == ".".as_bytes() || name == "..".as_bytes() {
+        return false;
+    }
+    for &byte in name {
+        if byte == b'/' || byte == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Makes the folder and its manifest. Until this is done, nothing is moved.
+#[partial]
+#[unconfined]
+fn begin(place: Place) -> Result<Run, String> {
+    if place.identity.is_none() {
+        if let Err(error) = DirBuilder::new().mode(0o700).create(to_os(&place.path)) {
+            return Err(refusal(&place.path, &format!("{error}")));
+        }
+    }
+    match begin_in(&place) {
+        Ok(run) => Ok(run),
+        Err(error) => Err(refusal(&place.path, &format!("{error}"))),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn begin_in(place: &Place) -> io::Result<Run> {
+    let folder = open_folder(&place.path, O_NOFOLLOW)?;
+    let status = folder.metadata()?;
+    let here = identity_of(&status);
+    if status.dev() != place.device || (place.identity.is_some() && place.identity != Some(here)) {
+        return Err(io::Error::other("it was replaced by another folder"));
+    }
+
+    let path = joined(&place.path, MANIFEST.as_bytes());
+    let mut manifest =
+        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(O_NOFOLLOW).open(to_os(&path))?;
+    if identity_of(&fs::symlink_metadata(to_os(&place.path))?) != here {
+        return Err(io::Error::other("it was replaced by another folder"));
+    }
+    if manifest.try_lock().is_err() {
+        return Err(io::Error::other("another lastcopy is using it"));
+    }
+    manifest.write_all(HEADER.as_bytes())?;
+    manifest.sync_all()?;
+    folder.sync_all()?;
+    open_folder(&folder_of(&place.path), 0)?.sync_all()?;
+    Ok(Run {
+        path: place.path.clone(),
+        device: place.device,
+        folder,
+        manifest,
+        next: 1,
+        renewed: Vec::new(),
+        moved: Vec::new(),
+        not_moved: Vec::new(),
+        stopped: None,
+    })
+}
+
+// ---- Moving files in
+
+/// Moves what the plan says could be removed. If there is nothing to move, it doesn't even make the folder.
+#[partial]
+#[unconfined]
+pub fn carry_out(place: Place, files: &[Found], report: &Report) -> Result<Moves, String> {
+    let mut linked = Vec::new();
+    for set in &report.sets {
+        for victim in &set.victims {
+            if victim.unseen > 0 {
+                for &file in &victim.paths {
+                    let why = format!(
+                        "it has {} more hard link(s) that this scan didn't see, so moving it would free nothing",
+                        victim.unseen,
+                    );
+                    linked.push(NotMoved { file, why });
+                }
+            }
+        }
+    }
+    let mut expected = 0;
+    for group in &report.planned {
+        for &partner in &group.partners {
+            if partner != NO_PARTNER {
+                expected += 1;
+            }
+        }
+    }
+    let path = place.path.clone();
+    if expected == 0 {
+        return Ok(Moves { path, moved: Vec::new(), not_moved: linked, stopped: None, frees: 0 });
+    }
+
+    let mut run = begin(place)?;
+    for group in &report.planned {
+        move_marked(&mut run, files, &group.members, &group.partners, &group.decisions);
+    }
+    let Run { moved, mut not_moved, mut stopped, .. } = run;
+    if moved.len() + not_moved.len() != expected && stopped.is_none() {
+        stopped = Some(String::from("internal error: a file was neither moved nor explained"));
+    }
+    not_moved.append(&mut linked);
+    let frees = freed_by(files, &moved);
+    Ok(Moves { path, moved, not_moved, stopped, frees })
+}
+
+/// The sizes of the files that have all of their names in quarantine.
+#[partial]
+fn freed_by(files: &[Found], moved: &[Moved]) -> u64 {
+    let mut order = Vec::new();
+    for it in moved {
+        order.push((identity(&files[it.file].stamp), it.file));
+    }
+    order.sort();
+    let mut sum: u64 = 0;
+    let mut i = 0;
+    while i < order.len() {
+        let (who, file) = order[i];
+        let mut names: u64 = 0;
+        while i < order.len() && order[i].0 == who {
+            names += 1;
+            i += 1;
+        }
+        if names == files[file].links {
+            sum = sum.saturating_add(files[file].stamp.size);
+        }
+    }
+    sum
+}
+
+/// Moves one file, after checking it and its kept copy again. This is the only function that moves a scanned file, and
+/// Rattle proves these two facts wherever it is called.
+#[partial]
+#[unconfined]
+pub fn move_out(
+    run: &mut Run,
+    files: &[Found],
+    members: &[usize],
+    decisions: &[Decision],
+    i: usize,
+    kept: usize,
+)
+    requires marked { specs.Marked decisions.now i }
+    requires stays { specs.Stays decisions.now kept }
+{
+    let file = members[i];
+    if run.stopped.is_some() {
+        run.not_moved.push(NotMoved { file, why: String::from("it wasn't tried, since the moves had stopped") });
+        return;
+    }
+    if let Err(why) = check_and_move(run, &files[file], &files[members[kept]], file) {
+        run.not_moved.push(NotMoved { file, why });
+    }
+}
+
+#[partial]
+#[unconfined]
+fn check_and_move(run: &mut Run, extra: &Found, keep: &Found, file: usize) -> Result<(), String> {
+    let name = &extra.path[name_start(&extra.path)..];
+    let (parent, home) = match open_home(extra) {
+        Ok(both) => both,
+        Err(error) => return Err(format!("its folder: {error}")),
+    };
+    let original = joined(&home, name);
+
+    let mut expected = copied(&extra.stamp);
+    for (who, stamp) in &run.renewed {
+        if *who == identity(&extra.stamp) {
+            expected = copied(stamp);
+        }
+    }
+    if identity(&extra.stamp) == identity(&keep.stamp) {
+        return Err(String::from("it and the kept file are the same file"));
+    }
+    if extra.stamp.device != run.device {
+        return Err(String::from("it isn't on the quarantine's file system"));
+    }
+    let mut extra_open = match open_to_read(&original) {
+        Ok(open) => open,
+        Err(error) => return Err(format!("it can't be opened again: {error}")),
+    };
+    let mut keep_open = match open_to_read(&keep.path) {
+        Ok(open) => open,
+        Err(error) => return Err(format!("the kept file, {}, can't be opened again: {error}", shown(&keep.path))),
+    };
+
+    check_both(&extra_open, &original, &expected, extra.links, &keep_open, keep)?;
+    compare(&mut extra_open, &mut keep_open, extra.stamp.size)?;
+
+    let number = run.next;
+    let line = line_of(number, &extra.stamp, &original);
+    if let Err(error) = record(&mut run.manifest, &line) {
+        let why = format!("the manifest can't be written: {error}");
+        run.stopped = Some(why.clone());
+        return Err(why);
+    }
+    run.next += 1;
+
+    // Syncing the manifest can take a while, so everything but the bytes is checked once more.
+    check_both(&extra_open, &original, &expected, extra.links, &keep_open, keep)?;
+    let number_name = format!("{number}").into_bytes();
+    if let Err(error) = rename_new(&parent, name, &run.folder, &number_name) {
+        return Err(format!("it can't be moved: {error}"));
+    }
+
+    // The last check and the move are two steps. If something came between them, this undoes the move.
+    let after = check_moved(&extra_open, &joined(&run.path, &number_name), &expected, extra.links, &keep_open, keep);
+    let mut trouble = None;
+    match after {
+        Ok(stamp) => {
+            if extra.links > 1 {
+                run.renewed.push((identity(&extra.stamp), stamp));
+            }
+        }
+        Err(why) => match rename_new(&run.folder, &number_name, &parent, name) {
+            Ok(()) => return Err(format!("{why}. That was noticed just after it was moved, so it was put back")),
+            Err(error) => trouble = Some(format!("{why}. It should have been put back, but that failed: {error}")),
+        },
+    }
+    if let Err(error) = sync_both(&run.folder, &parent) {
+        run.stopped = Some(format!("a move can't be synced to the disk: {error}"));
+    }
+    run.moved.push(Moved { file, number, trouble });
+    Ok(())
+}
+
+/// Opens the folder that a file was found in, and gives its absolute path.
+#[partial]
+#[unconfined]
+fn open_home(found: &Found) -> io::Result<(File, Vec<u8>)> {
+    let around = folder_of(&found.path);
+    let parent = open_folder(&around, 0)?;
+    let home = canonical(&around)?;
+    if identity_of(&parent.metadata()?) != found.parent
+        || identity_of(&fs::symlink_metadata(to_os(&home))?) != found.parent
+    {
+        return Err(io::Error::other("it was replaced by another folder"));
+    }
+    Ok((parent, home))
+}
+
+#[partial]
+#[unconfined]
+fn record(manifest: &mut File, line: &[u8]) -> io::Result<()> {
+    manifest.write_all(line)?;
+    manifest.sync_all()
+}
+
+#[partial]
+#[unconfined]
+fn sync_both(one: &File, other: &File) -> io::Result<()> {
+    one.sync_all()?;
+    other.sync_all()
+}
+
+/// Whether both files are as they were in the scan, and their paths still lead to them.
+#[partial]
+#[unconfined]
+fn check_both(
+    extra_open: &File,
+    extra_path: &[u8],
+    expected: &Stamp,
+    links: u64,
+    keep_open: &File,
+    keep: &Found,
+) -> Result<(), String> {
+    if let Err(why) = check_one(extra_open, extra_path, expected, links) {
+        return Err(why);
+    }
+    check_kept(keep_open, keep)
+}
+
+#[partial]
+#[unconfined]
+fn check_kept(keep_open: &File, keep: &Found) -> Result<(), String> {
+    match check_one(keep_open, &keep.path, &keep.stamp, keep.links) {
+        Ok(()) => Ok(()),
+        Err(why) => Err(format!("the kept file, {}, isn't as it was: {why}", shown(&keep.path))),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn check_one(open: &File, path: &[u8], expected: &Stamp, links: u64) -> Result<(), String> {
+    let status = match open.metadata() {
+        Ok(status) => status,
+        Err(error) => return Err(format!("{error}")),
+    };
+    if let Some(why) = difference(expected, &stamp_of(&status)) {
+        return Err(String::from(why));
+    }
+    if status.nlink() != links {
+        return Err(String::from("it has more or fewer hard links than before"));
+    }
+    match fs::symlink_metadata(to_os(path)) {
+        Ok(status) => match difference(expected, &stamp_of(&status)) {
+            Some(why) => Err(String::from(why)),
+            None => Ok(()),
+        },
+        Err(error) => Err(format!("it can't be found again: {error}")),
+    }
+}
+
+/// The same after a move, which changes the file's change time. It gives the file's new stamp.
+#[partial]
+#[unconfined]
+fn check_moved(
+    extra_open: &File,
+    new_path: &[u8],
+    expected: &Stamp,
+    links: u64,
+    keep_open: &File,
+    keep: &Found,
+) -> Result<Stamp, String> {
+    let now = match extra_open.metadata() {
+        Ok(status) => stamp_of(&status),
+        Err(error) => return Err(format!("{error}")),
+    };
+    let mut wanted = copied(expected);
+    wanted.changed = (now.changed.0, now.changed.1);
+    check_one(extra_open, new_path, &wanted, links)?;
+    check_kept(keep_open, keep)?;
+    Ok(now)
+}
+
+/// Compares two open files byte for byte. Both have to end where they should.
+#[partial]
+#[unconfined]
+fn compare(extra: &mut File, keep: &mut File, size: u64) -> Result<(), String> {
+    let mut left = vec![0u8; STEP];
+    let mut right = vec![0u8; STEP];
+    let mut total: u64 = 0;
+    loop {
+        let count = match fill(extra, &mut left) {
+            Ok(count) => count,
+            Err(error) => return Err(format!("it can't be read again: {error}")),
+        };
+        let other = match fill(keep, &mut right) {
+            Ok(count) => count,
+            Err(error) => return Err(format!("the kept file can't be read again: {error}")),
+        };
+        if count != other || left[..count] != right[..other] {
+            return Err(String::from("its bytes and the kept file's aren't the same any more"));
+        }
+        total += count as u64;
+        if count < STEP {
+            break;
+        }
+    }
+    if total != size {
+        return Err(String::from("its size changed"));
+    }
+    Ok(())
+}
+
+/// Reads until the buffer is full or the file ends.
+#[partial]
+#[unconfined]
+fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) => {
+                if error.kind() != ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(filled)
+}
+
+// ---- The manifest
+
+struct Line {
+    number: u64,
+    inode: u64,
+    size: u64,
+    modified: String,
+    path: Vec<u8>,
+}
+
+#[partial]
+fn time_of(stamp: &Stamp) -> String {
+    format!("{}.{:09}", stamp.modified.0, stamp.modified.1)
+}
+
+#[partial]
+fn line_of(number: u64, stamp: &Stamp, path: &[u8]) -> Vec<u8> {
+    let mut line =
+        format!("file\t{number}\t{}\t{}\t{}\t", stamp.inode, stamp.size, time_of(stamp)).into_bytes();
+    let is_text = std::str::from_utf8(path).is_ok();
+    for &byte in path {
+        if byte == b'\\' {
+            line.extend_from_slice(b"\\\\");
+        } else if byte < 0x20 || byte == 0x7f || (byte >= 0x80 && !is_text) {
+            line.extend_from_slice(format!("\\x{byte:02x}").as_bytes());
+        } else {
+            line.push(byte);
+        }
+    }
+    line.extend_from_slice(b"\tend\n");
+    line
+}
+
+/// Reads a line, without its newline. The file's name here is a number, so no line can name a file elsewhere.
+#[partial]
+fn parse_line(line: &[u8]) -> Option<Line> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    for i in 0..line.len() {
+        if line[i] == b'\t' {
+            fields.push(line[start..i].to_vec());
+            start = i + 1;
+        }
+    }
+    fields.push(line[start..].to_vec());
+    if fields.len() != 7 || fields[0] != text("file") || fields[6] != text("end") {
+        return None;
+    }
+    let number = number_of(&fields[1])?;
+    let inode = number_of(&fields[2])?;
+    let size = number_of(&fields[3])?;
+    let modified = String::from_utf8_lossy(&fields[4]).to_string();
+    let path = plain(&fields[5])?;
+    if path.is_empty() || path[0] != b'/' || !is_name(&path[name_start(&path)..]) {
+        return None;
+    }
+    Some(Line { number, inode, size, modified, path })
+}
+
+#[partial]
+fn number_of(field: &[u8]) -> Option<u64> {
+    if field.is_empty() || (field.len() > 1 && field[0] == b'0') {
+        return None;
+    }
+    let mut number: u64 = 0;
+    for &byte in field {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        number = number.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(number)
+}
+
+/// Undoes what `line_of` does to a path.
+#[partial]
+fn plain(field: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] != b'\\' {
+            path.push(field[i]);
+            i += 1;
+        } else if i + 1 < field.len() && field[i + 1] == b'\\' {
+            path.push(b'\\');
+            i += 2;
+        } else if i + 3 < field.len() && field[i + 1] == b'x' {
+            path.push(digit(field[i + 2])? * 16 + digit(field[i + 3])?);
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+#[partial]
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+// ---- Moving files back
+
+struct Back {
+    path: Vec<u8>,
+    number: u64,
+    /// Whether the file isn't as it was when it was moved.
+    changed: bool,
+}
+
+struct Restored {
+    back: Vec<Back>,
+    in_place: usize,
+    problems: Vec<(Vec<u8>, String)>,
+    /// Whether the last line was cut off. Its file was never moved.
+    cut: bool,
+}
+
+/// Moves each file back, unless something has its old name by now. It changes nothing in the manifest, so it can be run
+/// again, also after it was stopped halfway.
+#[partial]
+#[unconfined]
+pub fn restore(path: &[u8], json: bool) -> u8 {
+    let restored = match restore_all(path) {
+        Ok(restored) => restored,
+        Err(error) => {
+            complain(&format!("lastcopy: {} can't be restored: {error}. Nothing was moved\n", shown(path)));
+            return FAILED;
+        }
+    };
+    let text = if json { restored.to_json() } else { restored.to_text(path) };
+    if !print(&text) {
+        return FAILED;
+    }
+    if restored.problems.is_empty() { COMPLETE } else { INCOMPLETE }
+}
+
+#[partial]
+#[unconfined]
+fn restore_all(path: &[u8]) -> io::Result<Restored> {
+    let mut restored = Restored { back: Vec::new(), in_place: 0, problems: Vec::new(), cut: false };
+    let folder = open_folder(path, O_NOFOLLOW)?;
+    let mut manifest = match open_to_read(&joined(path, MANIFEST.as_bytes())) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            // It may have been stopped before it made the manifest, and so before it moved anything.
+            if error.kind() == ErrorKind::NotFound && fs::read_dir(to_os(path))?.next().is_none() {
+                return Ok(restored);
+            }
+            return Err(io::Error::other(format!("its manifest: {error}")));
+        }
+    };
+    if manifest.try_lock().is_err() {
+        return Err(io::Error::other("another lastcopy is using it"));
+    }
+    let mut bytes = Vec::new();
+    let _count = manifest.read_to_end(&mut bytes)?;
+    let header = HEADER.as_bytes();
+    if bytes.len() < header.len() {
+        if header[..bytes.len()] == bytes[..] {
+            restored.cut = !bytes.is_empty();
+            return Ok(restored);
+        }
+        return Err(io::Error::other("its manifest isn't one of lastcopy's"));
+    }
+    if bytes[..header.len()] != *header {
+        return Err(io::Error::other("its manifest isn't one of lastcopy's"));
+    }
+
+    let mut start = header.len();
+    for i in header.len()..bytes.len() {
+        if bytes[i] != b'\n' {
+            continue;
+        }
+        match parse_line(&bytes[start..i]) {
+            Some(line) => restore_one(path, &folder, line, &mut restored),
+            None => {
+                let why = String::from("this line of the manifest can't be understood, so its file wasn't moved");
+                restored.problems.push((bytes[start..i].to_vec(), why));
+            }
+        }
+        start = i + 1;
+    }
+    restored.cut = start < bytes.len();
+    Ok(restored)
+}
+
+#[partial]
+#[unconfined]
+fn restore_one(path: &[u8], folder: &File, line: Line, restored: &mut Restored) {
+    let number_name = format!("{}", line.number).into_bytes();
+    let status = match fs::symlink_metadata(to_os(&joined(path, &number_name))) {
+        Ok(status) => status,
+        Err(error) => {
+            if error.kind() == ErrorKind::NotFound {
+                // It was put back already, or it was never moved.
+                match fs::symlink_metadata(to_os(&line.path)) {
+                    Ok(_) => restored.in_place += 1,
+                    Err(_) => restored.problems.push((
+                        line.path,
+                        format!("it is neither here nor in the quarantine folder as {}", line.number),
+                    )),
+                }
+                return;
+            }
+            restored.problems.push((line.path, format!("{error}")));
+            return;
+        }
+    };
+    if !status.is_file() {
+        let why = format!("{} in the quarantine folder isn't a file, so it was left there", line.number);
+        restored.problems.push((line.path, why));
+        return;
+    }
+
+    let name = &line.path[name_start(&line.path)..];
+    let parent = match open_folder(&folder_of(&line.path), 0) {
+        Ok(parent) => parent,
+        Err(error) => {
+            let why = format!("its folder can't be opened: {error}. The file is still in quarantine as {}", line.number);
+            restored.problems.push((line.path, why));
+            return;
+        }
+    };
+    if let Err(error) = rename_new(folder, &number_name, &parent, name) {
+        let why = if error.kind() == ErrorKind::AlreadyExists {
+            format!("something else has this name now. The file is still in quarantine as {}", line.number)
+        } else {
+            format!("it can't be moved back: {error}. The file is still in quarantine as {}", line.number)
+        };
+        restored.problems.push((line.path, why));
+        return;
+    }
+    if let Err(error) = sync_both(&parent, folder) {
+        restored.problems.push((line.path.clone(), format!("it was moved back, but that can't be synced: {error}")));
+    }
+    let stamp = stamp_of(&status);
+    let changed = stamp.inode != line.inode || stamp.size != line.size || time_of(&stamp) != line.modified;
+    restored.back.push(Back { path: line.path, number: line.number, changed });
+}
+
+// ---- Reporting
+
+impl Moves {
+    #[partial]
+    pub fn is_complete(&self) -> bool {
+        if self.stopped.is_some() || !self.not_moved.is_empty() {
+            return false;
+        }
+        for it in &self.moved {
+            if it.trouble.is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[partial]
+    pub fn to_text(&self, files: &[Found]) -> String {
+        let mut out = String::new();
+        if !self.moved.is_empty() {
+            out.push_str(&format!("\nMoved into {}\n", shown(&self.path)));
+        }
+        for it in &self.moved {
+            out.push_str(&format!("  {} is now {}\n", shown(&files[it.file].path), it.number));
+            if let Some(trouble) = &it.trouble {
+                out.push_str(&format!("    WARNING: {trouble}\n"));
+            }
+        }
+        if !self.not_moved.is_empty() {
+            out.push_str("\nNot moved\n");
+        }
+        for it in &self.not_moved {
+            out.push_str(&format!("  {}: {}\n", shown(&files[it.file].path), it.why));
+        }
+        if let Some(why) = &self.stopped {
+            out.push_str(&format!("\nThe moves stopped early: {why}\n"));
+        }
+        out.push_str(&format!("\n{} file(s) were moved. Nothing was deleted, and no space is free yet.\n", self.moved.len()));
+        if !self.moved.is_empty() {
+            let folder = shown(&self.path);
+            out.push_str(&format!("To free up to {} bytes, delete {folder} yourself.\n", self.frees));
+            out.push_str(&format!("To put everything back, run lastcopy --restore {folder}\n"));
+        }
+        out
+    }
+
+    #[partial]
+    pub fn to_json(&self, files: &[Found]) -> String {
+        let folder = path_fields(&self.path);
+        let mut out = format!(",\"quarantine\":{{{folder},\"frees_now\":0,\"frees_when_you_delete_it\":{},", self.frees);
+        out.push_str("\"moved\":[");
+        let mut comma = "";
+        for it in &self.moved {
+            out.push_str(&format!("{comma}{{{},\"number\":{}", path_fields(&files[it.file].path), it.number));
+            if let Some(trouble) = &it.trouble {
+                out.push_str(&format!(",\"trouble\":{}", quoted(trouble)));
+            }
+            out.push_str("}");
+            comma = ",";
+        }
+        out.push_str("],\"not_moved\":[");
+        comma = "";
+        for it in &self.not_moved {
+            out.push_str(&format!("{comma}{{{},\"why\":{}}}", path_fields(&files[it.file].path), quoted(&it.why)));
+            comma = ",";
+        }
+        out.push_str("],\"stopped\":");
+        match &self.stopped {
+            Some(why) => out.push_str(&quoted(why)),
+            None => out.push_str("null"),
+        }
+        out.push_str("}");
+        out
+    }
+}
+
+impl Restored {
+    #[partial]
+    fn to_text(&self, folder: &[u8]) -> String {
+        let mut out = String::new();
+        for it in &self.back {
+            out.push_str(&format!("  back in place: {}\n", shown(&it.path)));
+            if it.changed {
+                out.push_str("    NOTE: it was changed or replaced while it was in quarantine\n");
+            }
+        }
+        for (path, why) in &self.problems {
+            out.push_str(&format!("  NOT RESTORED: {}: {why}\n", shown(path)));
+        }
+        if self.cut {
+            out.push_str("  The manifest's last line is cut off. Its file was never moved.\n");
+        }
+        out.push_str(&format!(
+            "{} file(s) were moved back, {} were in place already, and {} had a problem. Nothing was deleted.\n",
+            self.back.len(),
+            self.in_place,
+            self.problems.len(),
+        ));
+        out.push_str(&format!("{} and its manifest are still there.\n", shown(folder)));
+        out
+    }
+
+    #[partial]
+    fn to_json(&self) -> String {
+        let mut out = format!("{{\"nothing_was_deleted\":true,\"complete\":{},", self.problems.is_empty());
+        out.push_str(&format!("\"already_in_place\":{},\"last_line_is_cut\":{},", self.in_place, self.cut));
+        out.push_str("\"restored\":[");
+        let mut comma = "";
+        for it in &self.back {
+            let fields = path_fields(&it.path);
+            out.push_str(&format!("{comma}{{{fields},\"number\":{},\"changed\":{}}}", it.number, it.changed));
+            comma = ",";
+        }
+        out.push_str("],\"problems\":[");
+        comma = "";
+        for (path, why) in &self.problems {
+            out.push_str(&format!("{comma}{{{},\"error\":{}}}", path_fields(path), quoted(why)));
+            comma = ",";
+        }
+        out.push_str("]}\n");
+        out
+    }
+}

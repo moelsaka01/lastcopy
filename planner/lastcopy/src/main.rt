@@ -1,12 +1,15 @@
-//! Plans which duplicate files to remove. It never deletes, moves or changes a file.
+//! Plans which duplicate files to remove.
 //!
 //! This file is the proved part. The claim is `plan`'s contract, and `plan_next`'s says that it still holds when a
-//! scan is planned one size at a time. Their words are defined at the top of `specs/Lib.antt`.
-//! `scan.rt` lists and reads the files, and `scan/report.rt` prints the plan. Both are UNPROVED.
+//! scan is planned one size at a time. `move_marked` passes only files that the plan marked `Remove` to the function
+//! that moves them. The words of these contracts are defined at the top of `specs/Lib.antt`.
+//! `scan.rt` lists and reads the files, `scan/report.rt` prints the plan, and `quarantine.rt` moves files. All three
+//! are UNPROVED.
 
 #![targets("x86_64-linux")]
 #![total]
 
+mod quarantine;
 mod scan;
 
 /// One line of a scan. `identity` names the file itself, not its path: on Linux it is the device number
@@ -268,6 +271,101 @@ fn is_other(row: &Listing, size: usize, entry: &Entry) -> bool
     false
 }
 
+// ---- Moving. `quarantine::move_out` is the only function that moves a scanned file, and its `requires` says that the
+// plan marked that file `Remove`. Rattle checks that at every call in the program, and this is the only one.
+
+/// Moves the files of one group. `partners[i]` is the entry that is kept for entry `i`, or past the end if entry `i` is
+/// to be left alone.
+#[partial]
+#[unconfined]
+fn move_marked(
+    run: &mut quarantine::Run,
+    files: &[scan::Found],
+    members: &[usize],
+    partners: &[usize],
+    decisions: &[Decision],
+) {
+    let mut i = 0;
+    while i < partners.len() {
+        let kept = partners[i];
+        let marked = is_marked(decisions, i);
+        let stays = is_kept(decisions, kept);
+        if marked {
+            if stays {
+                quarantine::move_out(run, files, members, decisions, i, kept);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_marked(decisions: &[Decision], i: usize) -> bool
+    ensures { result ≡ true → specs.Marked decisions.now i }
+{
+    if i >= decisions.len() {
+        return false;
+    }
+    let marked = removes(&decisions[i]);
+    if marked {
+        return true;
+    }
+    false
+}
+
+fn is_kept(decisions: &[Decision], i: usize) -> bool
+    ensures { result ≡ true → specs.Stays decisions.now i }
+{
+    if i >= decisions.len() {
+        return false;
+    }
+    let stays = keeps(&decisions[i]);
+    if stays {
+        return true;
+    }
+    false
+}
+
+/// The name as Linux takes it, with a zero at the end. A system call may only be given such a string.
+fn terminated(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (bytes : List ℕ) → result ≡ Some bytes → specs.is_string bytes ≡ true }
+{
+    let long = is_long(name.len());
+    if long {
+        return None;
+    }
+    let mut string = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        let byte = name[i];
+        let zero = is_zero(byte);
+        if zero {
+            return None;
+        }
+        string.push(byte);
+        i += 1;
+    }
+    string.push(0);
+    Some(string)
+}
+
+fn is_long(length: usize) -> bool
+    ensures { result ≡ false → length < 4096 }
+{
+    if length < 4096 {
+        return false;
+    }
+    true
+}
+
+fn is_zero(byte: u8) -> bool
+    ensures { result ≡ false → 0 < byte }
+{
+    if byte > 0 {
+        return false;
+    }
+    true
+}
+
 #[partial]
 #[unconfined]
 fn main() -> u8 {
@@ -387,9 +485,20 @@ fn sample(identity: u128, byte: u8, length: usize) -> Entry {
     Entry { identity, contents: std::vec::from_elem(byte, length) }
 }
 
-fn removes(decision: &Decision) -> bool {
+fn removes(decision: &Decision) -> bool
+    ensures { result ≡ true → decision.now ≡ types.Remove }
+{
     match decision {
         Decision::Keep => false,
         Decision::Remove => true,
+    }
+}
+
+fn keeps(decision: &Decision) -> bool
+    ensures { result ≡ true → decision.now ≡ types.Keep }
+{
+    match decision {
+        Decision::Keep => true,
+        Decision::Remove => false,
     }
 }

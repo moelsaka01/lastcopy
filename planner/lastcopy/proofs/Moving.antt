@@ -1,0 +1,61 @@
+-- The goals of `terminated`, and the gate before `quarantine::move_out`.
+from RattleGenerated.Prelude use ThisTarget
+mod Moving ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.lastcopy.crate.needs use
+    move_marked-move_out-requires-marked-goal, move_marked-move_out-requires-stays-goal,
+    terminated-loop-i-preserved-goal, terminated-returns-goal
+from Rattle.lastcopy.crate.proofs.Planning use inside
+from Rattle.lastcopy.specs use NoZero, is_string
+from Rattle.std.specs.System.Linux use ends_at_first_zero
+from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.Bool use leb
+from native.List use get_elem?, lengths
+from std.Bool use true, ◌&&◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The gate: a file reaches `move_out` only if the plan marked it `Remove`, together with one marked `Keep`.
+
+pub move_marked-move_out-requires-marked {𝓁} : move_marked-move_out-requires-marked-goal {𝓁}
+move_marked-move_out-requires-marked known = known.is_marked-marked.ensures.value known.if-marked.is
+
+pub move_marked-move_out-requires-stays {𝓁} : move_marked-move_out-requires-stays-goal {𝓁}
+move_marked-move_out-requires-stays known = known.is_kept-stays.ensures.value known.if-stays.is
+
+-- ---- `terminated`
+
+pushed : (bytes : List ℕ) (last : ℕ) → NoZero bytes → 0 < last → NoZero (bytes ++ [ last ])
+pushed [] last _ positive zero byte at_byte = omega only (positive, inside at_byte)
+pushed [] _ _ _ (suc _) _ at_byte = absurd (grind only at_byte)
+pushed (_ ∷ _) _ none _ zero byte at_byte = none 0 byte at_byte
+pushed (_ ∷ rest) last none positive (suc k) byte at_byte =
+    pushed rest last (λ j other at_other. none (suc j) other at_other) positive k byte at_byte
+
+ends : (bytes : List ℕ) → NoZero bytes → ends_at_first_zero (bytes ++ [ 0 ]) ≡ true
+ends [] _ = refl
+ends (zero ∷ _) none = absurd (omega only (none 0 0 refl))
+ends (suc _ ∷ rest) none = ends rest (λ j other at_other. none (suc j) other at_other)
+
+one_longer : (bytes : List ℕ) → length (bytes ++ [ 0 ]) ≡ length bytes + 1
+one_longer _ = grind only lengths
+
+is_a_string : (bytes : List ℕ) → NoZero bytes → length bytes < 4096 → is_string (bytes ++ [ 0 ]) ≡ true
+is_a_string bytes none short =
+    let fits : length (bytes ++ [ 0 ]) ≤ 4096 = omega only (one_longer bytes, short) in
+    let small : leb (length (bytes ++ [ 0 ])) 4096 ≡ true = grind only fits in
+    λ i. ends bytes none i && small i
+
+pub terminated-loop-i-preserved {𝓁} : terminated-loop-i-preserved-goal {𝓁}
+terminated-loop-i-preserved known =
+    let positive = known.is_zero-zero.ensures.value known.if-zero.is in
+    ( grind (lengths, known.push.ensures.value), omega,
+      subst (λ it. NoZero it) (sym known.push.ensures.value)
+        (pushed known.loop-i.string known.element-name.value known.loop-i.invariant.2 positive))
+
+pub terminated-returns {𝓁} : terminated-returns-goal {𝓁}
+terminated-returns known bytes is =
+    let short = known.is_long-long.ensures.value known.if-long.is in
+    let same = known.loop-i.invariant.0 in
+    subst (λ it. is_string it ≡ true) (sym known.push-2.ensures.value ∙ inside is)
+      (is_a_string known.loop-i.string known.loop-i.invariant.2 (omega (same, known.loop-i.invariant.1, short)))
