@@ -546,21 +546,24 @@ def a_move_that_cannot_be_undone(d):
     for it in "ab":
         write(f"{d}/in/{it}", b"same" * 5000)
     keep, extra = sorted((f"{d}/in/{it}" for it in "ab"), key=lambda it: os.stat(it).st_ino)
-    # The first rename waits while the kept file is deleted. The second, which undoes it, is made to fail.
+    # It waits before each rename. The first is the move, and the second should undo it.
     running = subprocess.Popen(
         ["strace", "-qq", "-o", "/dev/null", "-e", "trace=renameat2", "-e",
-         "inject=renameat2:delay_enter=2000000:when=1", "-e", "inject=renameat2:error=EEXIST:when=2",
-         PROGRAM, "--quarantine", f"{d}/q", f"{d}/in"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+         "inject=renameat2:delay_enter=2000000:when=1+", PROGRAM, "--quarantine", f"{d}/q", f"{d}/in"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(1.2)
     os.remove(keep)
+    until = time.time() + 10
+    while os.path.exists(extra) and time.time() < until:
+        time.sleep(0.02)
+    write(extra, b"a new file")
     out, error = running.communicate(timeout=60)
     out = out.decode()
-    if "It should have been put back" not in out:  # this strace keeps only the last of two rules for one call
-        assert "so it was put back" in out or "can't be opened again" in out, out
-        print("    NOT COVERED: strace took only one of the two rules")
-        return
-    assert running.returncode == 1 and "DON'T delete" in out and "Then delete" not in out, out
-    assert os.path.exists(f"{d}/q/1") and not os.path.exists(extra)
+    assert running.returncode == 1 and "It should have been put back, but that failed: File exists" in out, (out, error)
+    assert "DON'T delete" in out and "Then delete" not in out, out
+    assert open(extra, "rb").read() == b"a new file"
+    assert len(restore(d, status=1)["problems"]) == 1 and open(extra, "rb").read() == b"a new file"
+    os.remove(extra)
     restore(d)
     assert open(extra, "rb").read() == b"same" * 5000
 
