@@ -66,7 +66,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bogus"
           cp -r planner/lastcopy "$RUNNER_TEMP/bogus/lastcopy"
-          printf '\npub bogus : Safe copies [ Remove, Remove ]\nbogus = grind\n' >> "$RUNNER_TEMP/bogus/lastcopy/proofs/Sanity.antt"
+          printf '\npub bogus : Keep ≡ Remove\nbogus = refl\n' >> "$RUNNER_TEMP/bogus/lastcopy/proofs/Sanity.antt"
           if rattle-run --proved --build-only "$RUNNER_TEMP/bogus/lastcopy" > bogus.log 2>&1; then
             echo "A FALSE LEMMA WAS ACCEPTED"; exit 1
           fi
