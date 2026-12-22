@@ -235,6 +235,35 @@ def over_the_memory_limit(d):
     assert scan(d, "--memory-limit", "3K")["could_be_removed"] == 4
 
 
+@test
+def memory_stays_near_the_limit(d):
+    """Four groups of two 30 MB files, under a limit of 64 MB."""
+    for size in range(4):
+        for it in "ab":
+            write(f"{d}/{size}{it}", bytes([size]) * (30_000_000 + size))
+    log = f"{d}.time"
+    done = run("--json", "--memory-limit", "64M", d, before=["/usr/bin/time", "-f", "%M", "-o", log], folder=d)
+    assert json.loads(done.stdout)["could_be_removed"] == 4
+    peak = int(open(log).read()) * 1024
+    print(f"    peak memory {peak / 1e6:.0f} MB")
+    assert 60e6 < peak < 64 * 2**20 + 8e6, peak
+
+
+@test
+def the_folder_check_notices_changes(d):
+    """`snapshot` has to be able to fail."""
+    write(f"{d}/a", b"abc")
+    for change in (lambda: os.chmod(f"{d}/a", 0o600), lambda: os.utime(f"{d}/a", ns=(1, 1)),
+                   lambda: overwrite(f"{d}/a", b"abd", True), lambda: os.link(f"{d}/a", f"{d}/b"),
+                   lambda: os.rename(f"{d}/b", f"{d}/c"), lambda: os.remove(f"{d}/c")):
+        before = snapshot(d)
+        change()
+        assert snapshot(d) != before
+    before = snapshot(d)
+    open(f"{d}/a", "rb").read()
+    assert snapshot(d) == before
+
+
 def while_paused(d, call, when, change, **more):
     """Stops the program for 1.5 s before its `when`th `call`, and makes the change meanwhile."""
     pause = f"inject={call}:delay_enter=1500000:when={when}"
@@ -387,7 +416,8 @@ def it_only_reads(d):
         "execve", "open", "openat", "read", "readv", "pread64", "close", "write", "writev", "stat", "lstat", "fstat",
         "newfstatat", "statx", "getdents64", "lseek", "mmap", "munmap", "mremap", "madvise", "mprotect", "brk",
         "exit", "exit_group", "arch_prctl", "rt_sigaction", "rt_sigprocmask", "sigaltstack", "getrandom",
-        "clock_gettime", "prlimit64", "poll", "set_tid_address", "sched_getaffinity"}
+        "clock_gettime", "prlimit64", "poll", "set_tid_address", "sched_getaffinity",
+        "getrlimit", "sysinfo"}  # these two only ask for the stack's limit and the size of the memory
     assert names <= allowed, names - allowed
 
 
