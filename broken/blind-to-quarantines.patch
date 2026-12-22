@@ -1,0 +1,11 @@
+--- a/src/quarantine.rt
++++ b/src/quarantine.rt
+@@ -192,7 +192,7 @@
+         Err(error) => return Kind::Unclear(format!("its file `manifest` can't be read: {error}")),
+     };
+     if is_manifest(&start[..count]) {
+-        return Kind::Quarantine;
++        return Kind::Ordinary;
+     }
+     if !is_cut_or_blank(&start[..count]) {
+         return Kind::Ordinary;

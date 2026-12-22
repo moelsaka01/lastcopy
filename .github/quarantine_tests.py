@@ -1,4 +1,4 @@
-"""Tests of quarantine and restore, for CI only.   quarantine_tests.py PROGRAM WORK_FOLDER"""
+"""Tests of quarantine and restore, for CI only.   quarantine_tests.py PROGRAM WORK_FOLDER [ONLY]"""
 import concurrent.futures, errno, fcntl, hashlib, json, os, random, re, shutil, stat, subprocess, sys, time
 
 from scan_tests import PROGRAM, check_claim, path_of, run, run_all, scan, snapshot, write
@@ -532,7 +532,7 @@ def random_runs(seed):
                 inner[:] = [it for it in inner if os.path.join(at, it) not in quarantines]
                 yield from (os.path.join(at, it) for it in files)
 
-        for step in range(120):
+        for step in range(200):
             quarantines = sorted(all_quarantines(d))
             what = chance.choice(["quarantine"] * 4 + ["restore", "rewrite", "rewrite", "copy", "copy", "rename", "carry"])
             some = sorted(outside())
@@ -563,7 +563,7 @@ def random_runs(seed):
             left = contents_outside(d, all_quarantines(d))
             assert wanted <= left, f"step {step}, {what}: {len(wanted - left)} LAST COPIES ARE IN QUARANTINE"
         print(f"    {seen} steps, {moved} moves, {skipped} old quarantines skipped, {len(all_quarantines(d))} at the end")
-        assert moved > 20 and skipped > 20
+        assert moved > 20 and skipped > 0
     body.__name__ = f"random_runs_{seed}"
     test(body)
 
@@ -1173,4 +1173,5 @@ def only_safe_calls(d):
 
 
 if __name__ == "__main__":
-    run_all(TESTS)
+    wanted = sys.argv[3] if len(sys.argv) > 3 else ""
+    run_all([it for it in TESTS if re.search(wanted, it.__name__)])

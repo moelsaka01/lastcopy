@@ -176,15 +176,51 @@ What can still go wrong:
   doesn't bring back its change time, or its folder's times. It doesn't make a folder that is gone: make it again, and
   run the restore again. If something else has the old name, the file stays in quarantine. If a file was changed while it
   was in quarantine, the changed file is what comes back, with a note.
-- **The manifest is trusted.** Someone who can edit it can make a restore move the quarantined files to any new name that
+- **The manifest is trusted by a restore.** Someone who can edit it can make a restore move the quarantined files to any new name that
   you could move them to. The folder is made so that only you can open it, unless you give an empty one of your own.
   If you lose the manifest, nothing here knows where the files came from.
 - **Power cuts.** Each line is synced before its move. CI stops the program at every write, sync and move on a small
   ext4 disk, and restores from a copy of that disk. That isn't a real power cut: a disk that says it has saved something
   when it hasn't could still lose a line. Other file systems weren't tested in this way.
+- **Several runs.** See the next part.
 - **Hard links.** A file with a link outside the scan isn't moved. Two names of one file are two moves, so if the second
   fails, one name is in quarantine and one isn't. A restore puts that right.
 - **Network and FUSE file systems** may answer that a rename failed when it was done, or the reverse. They weren't tested.
+
+**Anything about two or more runs together.** The proof is about the list of one scan. It knows nothing of earlier runs,
+or of folders that you are about to delete. An earlier version had a serious bug of this kind: a later scan could take a
+file in an old quarantine for the kept copy, and move the original into a second one. If you then deleted both, the last
+copy was gone. This is what the unproved code does about it now, and CI tests it:
+
+- **A scan skips every quarantine folder that it meets,** with all that is in it, and reports it. It knows one by its file
+  `manifest`: by how that starts, or by one whole line that is still like lastcopy's.
+- **A scan can't start in a quarantine.** If a folder or file that you name is one or is in one, the whole run is refused.
+- **If that can't be told, the folder is left out** and reported as a problem. That is so if `manifest` can't be opened or
+  read, is a symbolic link or a special file, or is empty, zeros or cut off next to files with numbers for names.
+- **A new quarantine can't be made in an old one,** or in a folder that got a file during the scan.
+- **A restore doesn't put a file into a folder that has become a quarantine since.** The file stays where it is.
+- **Runs at the same time** are safe by the order of the files' identity numbers: a file is only moved if a copy with a
+  smaller number stays, so the copy with the smallest number is never moved. CI runs five at once, and also makes long
+  random series of runs, restores, copies and renames, and checks after each step that every content has a copy outside
+  all quarantine folders.
+
+What can still lose the last copy:
+
+- **A manifest that is deleted, renamed or moved away.** Then nothing shows that the folder is a quarantine. A later scan
+  takes it for an ordinary folder, and may keep the copy in it and move your original. The same is true if damage leaves
+  none of its lines whole and it isn't just empty or zeros. **Never delete, rename or edit a `manifest`. Restore or delete
+  the whole folder.**
+- **Other folders that get emptied.** The kept copy may be in a trash folder, a cache, a folder for temporary files, or
+  what another cleaning program set aside. `lastcopy` doesn't know these. Don't scan them.
+- **Plans that you carry out by hand.** Two plans made at different times can each remove the file that the other keeps,
+  since a file gets a new identity number when a program saves it anew. Never act on an old plan. Make a new one after
+  every change, and remove only what that one says.
+- **A run that was stopped halfway.** If it was killed between a move and the check that follows it, nobody has looked
+  whether the kept file was still there, and no report says so. Restore that quarantine before you do anything else.
+- **Other ways into a quarantine.** The program looks at the folders above the ones that you name. If a folder inside a
+  quarantine is also mounted somewhere else (a bind mount), it can't see from there that it is in one.
+- **File systems with unstable identity numbers,** as some network and FUSE ones have. The order that makes runs at the
+  same time safe doesn't hold there.
 
 **Everything that makes two files different apart from their bytes.** Names, folders, dates, owners, permissions,
 extended attributes and alternate streams are ignored. (`plan` treats two empty files as identical, but the scanner never gives it one.)

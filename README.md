@@ -5,7 +5,7 @@
 It finds files with identical bytes and says which are extra. If you ask, it moves the extra ones into a quarantine
 folder, and it can put them all back. It never deletes a file, and has no option that does.
 
-![lastcopy finds three extra copies, moves them aside, and puts them back](docs/demo.gif)
+![lastcopy finds two extra copies, moves them aside, and puts them back](docs/demo.gif)
 
 ```
 lastcopy FOLDER...                              only shows the plan
@@ -17,6 +17,8 @@ lastcopy --restore NEW_FOLDER                   puts everything back
   still whole. After that, nothing here can bring the others back.
 - **You don't choose which copy is kept.** Read the plan first.
 - The quarantine folder has to be new or empty, on the same file system, and outside every folder that you scan.
+- **Old quarantine folders are skipped** in later scans, by the file `manifest` in them. Never delete, rename or edit
+  that file: without it, `lastcopy` can't tell that the files next to it are about to be deleted.
 - `--json` prints JSON, and `--memory-limit 500M` changes how much it reads at once (1G by default).
 - It exits with 0 if it did everything, 1 if something was left out, and 2 if it failed.
 
@@ -26,9 +28,24 @@ The proof is about lists in memory, checked by [Rattle](https://github.com/anthr
 known holes. It is not about your disk. [CLAIM.md](CLAIM.md) says exactly what is proved, what isn't, and what can still
 go wrong. This is an experiment: keep a backup.
 
-## Building it
+## Download
 
-It needs x86-64 Linux with AVX2. There is no download. With
+**There is no release yet.** CI already builds and tests the archive for 0.1.0. Once that is published, it will be on the
+releases page: one program for x86-64 Linux that needs nothing else installed, only a processor with AVX2. To check it
+before you run it:
+
+```
+sha256sum -c SHA256SUMS
+gh attestation verify lastcopy-x86_64-linux.tar.gz --repo moelsaka01/lastcopy
+tar xzf lastcopy-x86_64-linux.tar.gz
+```
+
+GitHub's attestation shows that this repository's workflow built the file, and from which commit. It doesn't show that the
+program or its compiler is right.
+
+## Building it yourself
+
+It needs x86-64 Linux with AVX2. With
 [rattleup](https://github.com/mikamika06/rattleup), an unofficial build of the Rattle compiler:
 
 ```

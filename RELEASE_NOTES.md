@@ -11,7 +11,8 @@ quarantine folder if you ask, and puts them back if you change your mind. It nev
   plan marked `Remove` are passed to the function that moves them.
 - **Tested in CI on real files, not proved:** reading, moving and restoring. The program is stopped before every system
   call of a small quarantine and of a restore, and everything comes back. The tests also cover files that change at the
-  worst moment, taken names, a full disk, missing permissions, and a disk copied in the middle of a run.
+  worst moment, taken names, a full disk, missing permissions, a disk copied in the middle of a run, and many runs on the
+  same folders, one after another and at the same time.
 
 ## Before you use it
 
@@ -19,6 +20,9 @@ quarantine folder if you ask, and puts them back if you change your mind. It nev
 - Quarantining frees no space until you delete the quarantine folder yourself. Check the kept files first.
 - Another program can still change a file between the last check and the move. The next check is meant to notice and put
   the file back, but that is not a guarantee.
+- Never delete, rename or edit the file `manifest` in a quarantine folder. Later scans know the folder by it. Without it,
+  they may count a file in there as the kept copy, and move your original.
+- The proof is about one scan. That several runs together are safe is tested, not proved. Don't scan trash folders.
 - You can't choose which copy is kept.
 - It runs on x86-64 Linux only. It isn't tested on network file systems, or on folders with many thousands of files.
 
