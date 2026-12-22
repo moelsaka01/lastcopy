@@ -142,10 +142,137 @@ fn same_bytes(left: &[u8], right: &[u8]) -> bool
     true
 }
 
-// ---- A sample, to show that the proved program runs. `main` exits with 0 if each decision is the expected one.
+// ---- One group of sizes at a time. A scan can't hold every file in memory, so it calls `plan_next` for each size,
+// from the largest down. `specs.Planned` says that the claim holds for all the groups so far, as one list.
+
+/// One file of a scan, and the size that each listing of it had.
+#[derive(Drop)]
+pub struct Listing {
+    pub identity: u128,
+    pub size: usize,
+}
+
+/// Whether `index` can be the index of a scan: the identities go up, so each file is there once and has one size.
+pub fn can_begin(index: &[Listing]) -> bool
+    ensures begins { result ≡ true → (bound : ℕ) → specs.Planned index.now bound [] [] }
+{
+    let mut i = 0;
+    let mut floor = 0u128;
+    while i < index.len() {
+        let low = is_low(&index[i], floor);
+        if low {
+            return false;
+        }
+        floor = index[i].identity;
+        i += 1;
+    }
+    true
+}
+
+/// Runs `plan` on all the entries of one size, which has to be below `bound`, the size of the group before.
+/// `places[i]` is where `index` has the file of `group[i]`. It refuses a group that isn't what the index says.
+pub fn plan_next(
+    index: &[Listing],
+    places: &[usize],
+    bound: usize,
+    size: usize,
+    group: &[Entry],
+) -> Option<Vec<Decision>>
+    ensures continues {
+        (entries : List types.Entry) (before decisions : List types.Decision)
+        → result ≡ Some decisions
+        → specs.Planned index.now bound entries before
+        → specs.Planned index.now size (entries ++ group.now) (before ++ decisions)
+    }
+{
+    let large = reaches(size, bound);
+    if large {
+        return None;
+    }
+    let stray = has_stray(index, places, size, group);
+    if stray {
+        return None;
+    }
+    let planned = plan(group);
+    planned
+}
+
+fn reaches(size: usize, bound: usize) -> bool
+    ensures { result ≡ false → size < bound }
+{
+    if size < bound {
+        return false;
+    }
+    true
+}
+
+fn is_low(row: &Listing, floor: u128) -> bool
+    ensures { result ≡ false → floor < row.now.identity }
+{
+    if floor < row.identity {
+        return false;
+    }
+    true
+}
+
+/// Whether an entry has another size, or isn't in the index with that size.
+fn has_stray(index: &[Listing], places: &[usize], size: usize, group: &[Entry]) -> bool
+    ensures { result ≡ false → specs.AllFit index.now size group.now }
+{
+    if places.len() != group.len() {
+        return true;
+    }
+    let mut i = 0;
+    while i < group.len() {
+        let stray = is_stray(index, places[i], size, &group[i]);
+        if stray {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_stray(index: &[Listing], place: usize, size: usize, entry: &Entry) -> bool
+    ensures { result ≡ false → specs.Fits index.now size entry.now }
+{
+    if place >= index.len() {
+        return true;
+    }
+    let differs = is_other(&index[place], size, entry);
+    if differs {
+        return true;
+    }
+    false
+}
+
+fn is_other(row: &Listing, size: usize, entry: &Entry) -> bool
+    ensures {
+        result ≡ false
+        → (length entry.now.contents ≡ size) × (row.now.identity ≡ entry.now.identity) × (row.now.size ≡ size)
+    }
+{
+    if entry.contents.len() != size {
+        return true;
+    }
+    if row.identity != entry.identity {
+        return true;
+    }
+    if row.size != size {
+        return true;
+    }
+    false
+}
 
 #[partial]
 fn main() -> u8 {
+    self_test()
+}
+
+// ---- A sample, to show that the proved program runs. It gives 0 if each decision is the expected one.
+
+#[partial]
+fn self_test() -> u8 {
     let mut entries = Vec::new();
     entries.push(sample(20, 7, 3));
     entries.push(sample(10, 7, 3));
@@ -178,10 +305,76 @@ fn main() -> u8 {
     let mut changed = Vec::new();
     changed.push(sample(10, 7, 3));
     changed.push(sample(10, 8, 3)); // the same file with other bytes
-    match plan(&changed) {
-        Some(_decisions) => 8,
-        None => 0,
+    if plan(&changed).is_some() {
+        return 8;
     }
+    self_test_in_groups()
+}
+
+/// The same files one size at a time, from the largest size down.
+#[partial]
+fn self_test_in_groups() -> u8 {
+    let mut index = Vec::new();
+    index.push(Listing { identity: 10, size: 3 });
+    index.push(Listing { identity: 20, size: 3 });
+    index.push(Listing { identity: 30, size: 4 });
+    if !can_begin(&index) {
+        return 9;
+    }
+
+    let mut large = Vec::new();
+    large.push(sample(30, 7, 4));
+    let mut place = Vec::new();
+    place.push(2);
+    match plan_next(&index, &place, 5, 4, &large) {
+        Some(decisions) => {
+            if decisions.len() != 1 {
+                return 10;
+            }
+            if removes(&decisions[0]) {
+                return 10;
+            }
+        }
+        None => return 11,
+    }
+
+    let mut small = Vec::new();
+    small.push(sample(20, 7, 3));
+    small.push(sample(10, 7, 3));
+    let mut places = Vec::new();
+    places.push(1);
+    places.push(0);
+    match plan_next(&index, &places, 4, 3, &small) {
+        Some(decisions) => {
+            if decisions.len() != 2 {
+                return 12;
+            }
+            if !removes(&decisions[0]) {
+                return 12;
+            }
+            if removes(&decisions[1]) {
+                return 12;
+            }
+        }
+        None => return 13,
+    }
+
+    // A size that isn't below the last one, and a file that isn't where the index has it, are refused.
+    if plan_next(&index, &places, 3, 3, &small).is_some() {
+        return 14;
+    }
+    let mut swapped = Vec::new();
+    swapped.push(0);
+    swapped.push(1);
+    if plan_next(&index, &swapped, 4, 3, &small).is_some() {
+        return 15;
+    }
+    // One file with two sizes.
+    index.push(Listing { identity: 30, size: 5 });
+    if can_begin(&index) {
+        return 16;
+    }
+    0
 }
 
 #[partial]

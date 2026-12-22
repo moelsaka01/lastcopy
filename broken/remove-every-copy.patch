@@ -157,7 +157,7 @@
 -        ])
 --- a/lastcopy/proofs/Lib.antt
 +++ b1/lastcopy/proofs/Lib.antt
-@@ -3,8 +3,7 @@
+@@ -3,9 +3,8 @@
  
  pub mod Planning
  pub mod Sanity
@@ -165,8 +165,8 @@
  pub mod Answers
 -pub mod Keeping
 -pub mod Claim
- 
- pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+ pub mod Grouping
+ pub mod Groups
 --- a/lastcopy/specs/Lib.antt
 +++ b1/lastcopy/specs/Lib.antt
 @@ -49,9 +49,9 @@

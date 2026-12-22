@@ -2,9 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.lastcopy.crate.given use
-    contradicted-given, contradictory-given, has_better_twin-given, plan-given, same_bytes-given
-from Rattle.lastcopy.specs use Agrees, At, Better, Decided
-from Rattle.lastcopy.types use Entry
+    can_begin-given, contradicted-given, contradictory-given, has_better_twin-given, has_stray-given, plan-given,
+    same_bytes-given
+from Rattle.lastcopy.specs use Agrees, At, Better, Decided, Fits
+from Rattle.lastcopy.types use Entry, Listing
 from RattleGenerated.Prelude use length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_elem?
 
@@ -48,4 +49,19 @@ abbrev pub same_bytes {𝓁} : same_bytes-given {𝓁, _}
 same_bytes = record {
   loop-i = λ now. (k : ℕ) → k < now.i → get_elem? now.left.now k ≡ get_elem? now.right.now k;
   loop-i-measure = λ now. length now.left - now.i;
+}
+
+abbrev pub can_begin {𝓁} : can_begin-given {𝓁, _}
+can_begin = record {
+  loop-i = λ now.
+      ((k : ℕ) (f : Listing) → k < now.i → At now.index.now k f → f.identity ≤ now.floor)
+      × ((j k : ℕ) (f g : Listing)
+        → j < k → k < now.i → At now.index.now j f → At now.index.now k g → f.identity < g.identity);
+  loop-i-measure = λ now. length now.index - now.i;
+}
+
+abbrev pub has_stray {𝓁} : has_stray-given {𝓁, _}
+has_stray = record {
+  loop-i = λ now. (k : ℕ) (f : Entry) → k < now.i → At now.group.now k f → Fits now.index.now now.size f;
+  loop-i-measure = λ now. length now.group - now.i;
 }

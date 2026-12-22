@@ -1,0 +1,210 @@
+-- Why planning one size at a time is as good as planning the whole list: the argument itself, about lists alone.
+-- Two entries with different sizes can't have the same bytes, and the index says that they aren't the same file.
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front
+from Rattle.lastcopy.crate.proofs.Planning use inside
+from Rattle.lastcopy.specs use
+    AllFit, Ascending, At, Claim, Fits, IsListed, OneKept, Planned, Safe, Steps, joined
+from Rattle.lastcopy.types use Decision, Entry, Keep, Listing, Remove
+from RattleGenerated.Prelude use
+    List, Some, [], inl, inr, length, refl, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Positions in two lists that are joined
+
+cut : {A : Type 0} (front back : List A) (i : ℕ) (x : A)
+    → At (front ++ back) i x
+    → (At front i x) ⊎ ((k : ℕ) × (i ≡ length front + k) × (At back k x))
+cut front back i x at_x =
+    let sides : (i < length front) ⊎ (length front ≤ i) = omega in
+    elim sides [
+      | inl below ↦ inl (sym (at_front front back i below) ∙ at_x)
+      | inr after ↦
+          let split : i ≡ length front + (i - length front) = omega only after in
+          inr (i - length front, split, sym (at_back front back i (i - length front) split) ∙ at_x)
+    ]
+
+in_front : {A : Type 0} (front back : List A) (i : ℕ) (x : A) → At front i x → At (front ++ back) i x
+in_front front back i x at_x = at_front front back i (at_bound front i at_x) ∙ at_x
+
+in_back : {A : Type 0} (front back : List A) (i k : ℕ) (x : A)
+    → i ≡ length front + k → At back k x → At (front ++ back) i x
+in_back front back i k x sum at_x = at_back front back i k sum ∙ at_x
+
+nowhere : {A : Type 0} (i : ℕ) (x : A) → At [] i x → ⊥
+nowhere i x at_x = grind only at_x
+
+-- ---- Two parts that share no bytes and no file
+
+mod _ (first second : List Entry) (before after : List Decision)
+    (as_long : length before ≡ length first)
+    (separate : (i k : ℕ) (f h : Entry)
+      → At first i f → At second k h → (f.contents ≢ h.contents) × (f.identity ≢ h.identity)) where
+
+  kept_in_front : (j : ℕ) (g : Entry) → At first j g
+      → ((k : ℕ) (h : Entry) → At first k h → h.identity ≡ g.identity → At before k Keep)
+      → (k : ℕ) (h : Entry) → At (first ++ second) k h → h.identity ≡ g.identity → At (before ++ after) k Keep
+  kept_in_front j g at_g kept k h at_h same = elim (cut first second k h at_h) [
+    | inl here ↦ in_front before after k Keep (kept k h here same)
+    | inr there ↦
+        let apart = separate j there.0 g h at_g there.2 in
+        absurd (apart.1 (sym same))
+  ]
+
+  kept_in_back : (j : ℕ) (g : Entry) → At second j g
+      → ((k : ℕ) (h : Entry) → At second k h → h.identity ≡ g.identity → At after k Keep)
+      → (k : ℕ) (h : Entry) → At (first ++ second) k h → h.identity ≡ g.identity → At (before ++ after) k Keep
+  kept_in_back j g at_g kept k h at_h same = elim (cut first second k h at_h) [
+    | inl here ↦
+        let apart = separate k j h g here at_g in
+        absurd (apart.1 same)
+    | inr there ↦ in_back before after k there.0 Keep (omega only (there.1, as_long)) (kept there.0 h there.2 same)
+  ]
+
+  pub joined_safe : Safe first before → Safe second after → Safe (first ++ second) (before ++ after)
+  joined_safe safe_first safe_second i f at_f removed = elim (cut first second i f at_f) [
+    | inl here ↦
+        let below : i < length before = omega only (at_bound first i here, as_long) in
+        let gone : At before i Remove = sym (at_front before after i below) ∙ removed in
+        let kept = safe_first i f here gone in
+        ( kept.0, kept.1, in_front first second kept.0 kept.1 kept.2, kept.3, kept.4,
+          kept_in_front kept.0 kept.1 kept.2 kept.5)
+    | inr there ↦
+        let place : i ≡ length before + there.0 = omega only (there.1, as_long) in
+        let gone : At after there.0 Remove = sym (at_back before after i there.0 place) ∙ removed in
+        let kept = safe_second there.0 f there.2 gone in
+        ( length first + kept.0, kept.1, in_back first second (length first + kept.0) kept.0 kept.1 refl kept.2,
+          kept.3, kept.4, kept_in_back kept.0 kept.1 kept.2 kept.5)
+  ]
+
+  pub joined_useful : OneKept first before → OneKept second after → OneKept (first ++ second) (before ++ after)
+  joined_useful useful_first useful_second i f at_f = elim (cut first second i f at_f) [
+    | inl here ↦
+        let kept = useful_first i f here in
+        ( kept.0, kept.1, in_front first second kept.0 kept.1 kept.2, kept.3,
+          kept_in_front kept.0 kept.1 kept.2 kept.4,
+          λ k h at_h same differs. elim (cut first second k h at_h) [
+            | inl near ↦ in_front before after k Remove (kept.5 k h near same differs)
+            | inr far ↦
+                let apart = separate i far.0 f h here far.2 in
+                absurd (apart.0 (sym same))
+          ])
+    | inr there ↦
+        let kept = useful_second there.0 f there.2 in
+        ( length first + kept.0, kept.1, in_back first second (length first + kept.0) kept.0 kept.1 refl kept.2,
+          kept.3, kept_in_back kept.0 kept.1 kept.2 kept.4,
+          λ k h at_h same differs. elim (cut first second k h at_h) [
+            | inl near ↦
+                let apart = separate k there.0 h f near there.2 in
+                absurd (apart.0 same)
+            | inr far ↦
+                in_back before after k far.0 Remove (omega only (far.1, as_long)) (kept.5 far.0 h far.2 same differs)
+          ])
+  ]
+
+-- ---- Different sizes are enough
+
+three_ways : (a b : ℕ) → (a < b) ⊎ ((b < a) ⊎ (a ≡ b))
+three_ways a b =
+    let sides : (a < b) ⊎ (b ≤ a) = omega in
+    elim sides [
+      | inl below ↦ inl below
+      | inr above ↦
+          let which : (b < a) ⊎ (a ≡ b) = omega only above in
+          inr which
+    ]
+
+-- One file has one size.
+same_size : (index : List Listing) → Ascending index
+    → (f h : Entry) → IsListed index f → IsListed index h → f.identity ≡ h.identity
+    → length f.contents ≡ length h.contents
+same_size index ascending f h of_f of_h same = elim (three_ways of_f.0 of_h.0) [
+  | inl below ↦
+      let order = ascending of_f.0 of_h.0 of_f.1 of_h.1 below of_f.2 of_h.2 in
+      absurd (omega only (order, of_f.3, of_h.3, same))
+  | inr rest ↦ elim rest [
+      | inl above ↦
+          let order = ascending of_h.0 of_f.0 of_h.1 of_f.1 above of_h.2 of_f.2 in
+          absurd (omega only (order, of_f.3, of_h.3, same))
+      | inr equal ↦
+          let row : of_f.1 ≡ of_h.1 = inside (sym of_f.2 ∙ ap (get_elem? index) equal ∙ of_h.2) in
+          sym of_f.4 ∙ ap (λ it. it.size) row ∙ of_h.4
+    ]
+]
+
+separated : (index : List Listing) (size bound : ℕ) (first second : List Entry)
+    → Ascending index
+    → size < bound
+    → ((i : ℕ) (f : Entry) → At first i f → (bound ≤ length f.contents) × (IsListed index f))
+    → AllFit index size second
+    → (i k : ℕ) (f h : Entry) → At first i f → At second k h
+    → (f.contents ≢ h.contents) × (f.identity ≢ h.identity)
+separated index size bound first second ascending smaller large fits i k f h at_f at_h =
+    let of_f = large i f at_f in
+    let of_h = fits k h at_h in
+    ( (λ same.
+        let lengths_agree : length f.contents ≡ length h.contents = ap (λ it. length it) same in
+        omega only (lengths_agree, of_f.0, of_h.0, smaller)),
+      (λ same.
+        let lengths_agree : length f.contents ≡ length h.contents =
+            same_size index ascending f h of_f.1 of_h.1 same in
+        omega only (lengths_agree, of_f.0, of_h.0, smaller)))
+
+-- ---- One more group, and then any number of them
+
+pub nothing_yet : (index : List Listing) (bound : ℕ) → Ascending index → Planned index bound [] []
+nothing_yet index bound ascending =
+    ( ascending, refl, (λ i f at_f. absurd (nowhere i f at_f)), (λ i f at_f _. absurd (nowhere i f at_f)),
+      (λ i f at_f. absurd (nowhere i f at_f)))
+
+pub one_more_group : (index : List Listing) (size bound : ℕ) (first second : List Entry) (before after : List Decision)
+    → size < bound
+    → AllFit index size second
+    → length after ≡ length second
+    → Safe second after
+    → OneKept second after
+    → Planned index bound first before
+    → Planned index size (first ++ second) (before ++ after)
+one_more_group index size bound first second before after smaller fits as_long safe useful planned =
+    let separate = separated index size bound first second planned.0 smaller planned.2 fits in
+    let decisions_long = length-append before after in
+    let entries_long = length-append first second in
+    ( planned.0,
+      omega only (decisions_long, entries_long, as_long, planned.1),
+      (λ i f at_f. elim (cut first second i f at_f) [
+        | inl here ↦
+            let fact = planned.2 i f here in
+            (omega only (fact.0, smaller), fact.1)
+        | inr there ↦
+            let fact = fits there.0 f there.2 in
+            (omega only fact.0, fact.1)
+      ]),
+      joined_safe first second before after planned.1 separate planned.3 safe,
+      joined_useful first second before after planned.1 separate planned.4 useful)
+
+more_groups : (index : List Listing) (groups : List (List Entry)) (plans : List (List Decision)) (bound : ℕ)
+    (first : List Entry) (before : List Decision)
+    → Steps index bound groups plans
+    → Planned index bound first before
+    → Claim (first ++ joined groups) (before ++ joined plans)
+more_groups _ [] [] _ first before _ planned =
+    subst (λ it. Claim it (before ++ [])) (sym (append-nil first))
+      (subst (λ it. Claim first it) (sym (append-nil before)) (planned.3, planned.4))
+more_groups _ [] (_ ∷ _) _ _ _ steps _ = absurd steps
+more_groups _ (_ ∷ _) [] _ _ _ steps _ = absurd steps
+more_groups index (group ∷ groups) (decisions ∷ plans) bound first before steps planned =
+    let next = one_more_group index steps.0 bound first group before decisions
+        steps.1 steps.2 steps.3 steps.4 steps.5 planned in
+    let rest = more_groups index groups plans steps.0 (first ++ group) (before ++ decisions) steps.6 next in
+    subst (λ it. Claim it (before ++ (decisions ++ joined plans))) (append_assoc first group (joined groups))
+      (subst (λ it. Claim ((first ++ group) ++ joined groups) it) (append_assoc before decisions (joined plans)) rest)
+
+-- However many groups there are, planning each on its own keeps the claim true for the whole list.
+pub whole_list : (index : List Listing) (groups : List (List Entry)) (plans : List (List Decision)) (bound : ℕ)
+    → Ascending index
+    → Steps index bound groups plans
+    → Claim (joined groups) (joined plans)
+whole_list index groups plans bound ascending steps =
+    more_groups index groups plans bound [] [] steps (nothing_yet index bound ascending)

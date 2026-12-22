@@ -1,8 +1,8 @@
 -- What `plan` promises. Only the first part has to be read to know the claim.
 
-from Rattle.lastcopy.types use Decision, Entry, Keep, Remove
+from Rattle.lastcopy.types use Decision, Entry, Keep, Listing, Remove
 from RattleGenerated.Prelude use
-    List, Some, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+    List, Some, [], length, ℕ, ⊤, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
 -- ---- The claim
@@ -40,6 +40,50 @@ Contradicted entries f =
 
 abbrev pub Contradictory : List Entry → Type 0
 Contradictory entries = (i : ℕ) × (f : Entry) × (At entries i f) × (Contradicted entries f)
+
+-- ---- The claim for a scan that is planned one size at a time
+
+-- A scan's index has each file once. The identities go up, so one file can't have two sizes.
+abbrev pub Ascending : List Listing → Type 0
+Ascending index = (j k : ℕ) (f g : Listing) → j < k → At index j f → At index k g → f.identity < g.identity
+
+-- The index has the entry's file, with the size of the entry's contents.
+abbrev pub IsListed : List Listing → Entry → Type 0
+IsListed index f =
+    (k : ℕ) × (row : Listing) × (At index k row) × (row.identity ≡ f.identity) × (row.size ≡ length f.contents)
+
+-- The claim holds for `entries` and `decisions`, which are those of all the groups so far, joined into one list.
+-- Every size so far is at least `bound`, so a group with a smaller size has no copy of, and no link to, any of them.
+abbrev pub Planned : List Listing → ℕ → List Entry → List Decision → Type 0
+Planned index bound entries decisions =
+    (Ascending index)
+    × (length decisions ≡ length entries)
+    × ((i : ℕ) (f : Entry) → At entries i f → (bound ≤ length f.contents) × (IsListed index f))
+    × (Safe entries decisions)
+    × (OneKept entries decisions)
+
+-- One group: each entry has the group's size, and is in the index.
+abbrev pub Fits : List Listing → ℕ → Entry → Type 0
+Fits index size f = (length f.contents ≡ size) × (IsListed index f)
+
+abbrev pub AllFit : List Listing → ℕ → List Entry → Type 0
+AllFit index size group = (k : ℕ) (f : Entry) → At group k f → Fits index size f
+
+-- The whole list, when any number of groups were planned, each with a smaller size than the one before.
+abbrev pub joined : {A : Type 0} → List (List A) → List A
+joined [] = []
+joined (group ∷ groups) = group ++ joined groups
+
+abbrev pub Steps : List Listing → ℕ → List (List Entry) → List (List Decision) → Type 0
+Steps _ _ [] [] = ⊤
+Steps _ _ [] (_ ∷ _) = ⊥
+Steps _ _ (_ ∷ _) [] = ⊥
+Steps index bound (group ∷ groups) (decisions ∷ plans) =
+    (size : ℕ) × (size < bound) × (AllFit index size group) × (length decisions ≡ length group)
+    × (Safe group decisions) × (OneKept group decisions) × (Steps index size groups plans)
+
+abbrev pub Claim : List Entry → List Decision → Type 0
+Claim entries decisions = (Safe entries decisions) × (OneKept entries decisions)
 
 -- ---- Used between `plan` and the functions that it calls
 

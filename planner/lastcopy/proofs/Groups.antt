@@ -1,0 +1,82 @@
+-- The goals of `can_begin`, `plan_next` and the functions that they call.
+from RattleGenerated.Prelude use ThisTarget
+mod Groups ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.lastcopy.crate.needs use
+    can_begin-loop-i-init-goal, can_begin-loop-i-preserved-goal, can_begin-returns-clause-begins-goal,
+    has_stray-loop-i-preserved-goal, has_stray-returns-goal, is_stray-returns-goal,
+    plan_next-returns-clause-continues-goal
+from Rattle.lastcopy.crate.proofs.Grouping use nothing_yet, one_more_group
+from Rattle.lastcopy.crate.proofs.Planning use inside, last_or_before
+from Rattle.lastcopy.specs use Fits
+from RattleGenerated.Prelude use Some, inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `can_begin`
+
+pub can_begin-loop-i-init {𝓁} : can_begin-loop-i-init-goal {𝓁}
+can_begin-loop-i-init known =
+    ((λ k f below _. absurd (omega only below)), (λ j k f g _ below _ _. absurd (omega only below)))
+
+pub can_begin-loop-i-preserved {𝓁} : can_begin-loop-i-preserved-goal {𝓁}
+can_begin-loop-i-preserved known =
+    let index = known.args.index.now in
+    let above : known.loop-i.floor < known.element-index.value.identity =
+        known.is_low-low.ensures.value known.if-low.is in
+    ( (λ k f below at_f. elim (last_or_before k known.loop-i.i known.i.result known.i.is below) [
+        | inl before ↦ omega only (known.loop-i.invariant.0 k f before at_f, above)
+        | inr is_last ↦
+            let entry : f ≡ known.element-index.value =
+                inside (sym at_f ∙ ap (get_elem? index) is_last ∙ known.element-index.is) in
+            omega only (ap (λ it. it.identity) entry)
+      ]),
+      (λ j k f g order below at_f at_g. elim (last_or_before k known.loop-i.i known.i.result known.i.is below) [
+        | inl before ↦ known.loop-i.invariant.1 j k f g order before at_f at_g
+        | inr is_last ↦
+            let entry : g ≡ known.element-index.value =
+                inside (sym at_g ∙ ap (get_elem? index) is_last ∙ known.element-index.is) in
+            let earlier : j < known.loop-i.i = omega only (order, is_last) in
+            omega only (known.loop-i.invariant.0 j f earlier at_f, above, ap (λ it. it.identity) entry)
+      ]))
+
+pub can_begin-returns-clause-begins {𝓁} : can_begin-returns-clause-begins-goal {𝓁}
+can_begin-returns-clause-begins known _ bound =
+    nothing_yet known.args.index.now bound
+      (λ j k f g order at_f at_g.
+        known.loop-i.invariant.1 j k f g order
+          (omega (at_bound known.args.index.now k at_g, known.loop-i-test.is)) at_f at_g)
+
+-- ---- `is_stray` and `has_stray`
+
+pub is_stray-returns {𝓁} : is_stray-returns-goal {𝓁}
+is_stray-returns known _ =
+    let facts = known.is_other-differs.ensures.value known.if-differs.is in
+    ( facts.0,
+      (known.args.place, known.element-index.value, known.element-index.is, facts.1, facts.2 ∙ sym facts.0))
+
+pub has_stray-loop-i-preserved {𝓁} : has_stray-loop-i-preserved-goal {𝓁}
+has_stray-loop-i-preserved known k f below at_f =
+    elim (last_or_before k known.loop-i.i known.i.result known.i.is below) [
+      | inl before ↦ known.loop-i.invariant k f before at_f
+      | inr is_last ↦
+          let entry : known.element-group.value ≡ f =
+              inside (sym known.element-group.is ∙ ap (get_elem? known.args.group.now) (sym is_last) ∙ at_f) in
+          subst (λ it. Fits known.args.index.now known.args.size it) entry
+            (known.is_stray-stray.ensures.value known.if-stray.is)
+    ]
+
+pub has_stray-returns {𝓁} : has_stray-returns-goal {𝓁}
+has_stray-returns known _ k f at_f =
+    known.loop-i.invariant k f (omega (at_bound known.args.group.now k at_f, known.loop-i-test.is)) at_f
+
+-- ---- `plan_next`
+
+pub plan_next-returns-clause-continues {𝓁} : plan_next-returns-clause-continues-goal {𝓁}
+plan_next-returns-clause-continues known entries before decisions is planned =
+    let smaller = known.reaches-large.ensures.value known.if-large.is in
+    let fits = known.has_stray-stray.ensures.value known.if-stray.is in
+    let said = known.plan-planned.ensures in
+    one_more_group known.args.index.now known.args.size known.args.bound entries known.args.group.now before decisions
+      smaller fits (said.aligned decisions is) (said.safe decisions is) (said.useful decisions is) planned
