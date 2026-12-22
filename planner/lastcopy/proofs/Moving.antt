@@ -20,11 +20,11 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 pub move_marked-move_out-requires-clause-marked {𝓁} :
     ⦃strings : string-String-read-Hidden {𝓁}⦄ → move_marked-move_out-requires-clause-marked-goal {𝓁}
-move_marked-move_out-requires-clause-marked known = known.is_marked-marked.ensures.value known.if-marked.is
+move_marked-move_out-requires-clause-marked _ known = known.is_marked-marked.ensures.value known.if-marked.is
 
 pub move_marked-move_out-requires-clause-stays {𝓁} :
     ⦃strings : string-String-read-Hidden {𝓁}⦄ → move_marked-move_out-requires-clause-stays-goal {𝓁}
-move_marked-move_out-requires-clause-stays known = known.is_kept-stays.ensures.value known.if-stays.is
+move_marked-move_out-requires-clause-stays _ known = known.is_kept-stays.ensures.value known.if-stays.is
 
 -- ---- `terminated`
 
