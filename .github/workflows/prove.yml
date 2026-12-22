@@ -67,6 +67,20 @@ jobs:
         run: python3 .github/quarantine_tests.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/moves"
       - name: Speed on 1,000 generated files
         run: python3 .github/speed.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/speed"
+      - name: Record the demo
+        run: |
+          python3 -c 'import PIL' 2> /dev/null || { sudo apt-get update -qq; sudo apt-get install -qqy python3-pil fonts-dejavu-core; }
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf || sudo apt-get install -qqy fonts-dejavu-core
+          python3 .github/demo.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/demo.gif"
+          sha256sum "$RUNNER_TEMP/demo.gif"
+      - name: Keep the demo for a day, to copy it into the repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo
+          path: |
+            ${{ runner.temp }}/demo.gif
+            ${{ runner.temp }}/demo.png
+          retention-days: 1
       - name: "Broken on purpose: a planner that removes every copy"
         if: always() && steps.planner.outcome == 'success'
         run: bash .github/broken.sh remove-every-copy 4 returns-clause-safe returns-clause-useful

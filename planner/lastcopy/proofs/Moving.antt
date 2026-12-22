@@ -8,6 +8,7 @@ from Rattle.lastcopy.crate.needs use
     terminated-loop-i-preserved-goal, terminated-returns-goal
 from Rattle.lastcopy.crate.proofs.Planning use inside
 from Rattle.lastcopy.specs use NoZero, is_string
+from Rattle.std.contracts use string-String-read-Hidden
 from Rattle.std.specs.System.Linux use ends_at_first_zero
 from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.Bool use leb
@@ -17,10 +18,12 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- ---- The gate: a file reaches `move_out` only if the plan marked it `Remove`, together with one marked `Keep`.
 
-pub move_marked-move_out-requires-clause-marked {𝓁} : move_marked-move_out-requires-clause-marked-goal {𝓁}
+pub move_marked-move_out-requires-clause-marked {𝓁} :
+    ⦃strings : string-String-read-Hidden {𝓁}⦄ → move_marked-move_out-requires-clause-marked-goal {𝓁}
 move_marked-move_out-requires-clause-marked known = known.is_marked-marked.ensures.value known.if-marked.is
 
-pub move_marked-move_out-requires-clause-stays {𝓁} : move_marked-move_out-requires-clause-stays-goal {𝓁}
+pub move_marked-move_out-requires-clause-stays {𝓁} :
+    ⦃strings : string-String-read-Hidden {𝓁}⦄ → move_marked-move_out-requires-clause-stays-goal {𝓁}
 move_marked-move_out-requires-clause-stays known = known.is_kept-stays.ensures.value known.if-stays.is
 
 -- ---- `terminated`
