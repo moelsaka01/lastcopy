@@ -898,7 +898,18 @@ impl Moves {
         out.push_str(&format!("\n{} file(s) were moved. Nothing was deleted, and no space is free yet.\n", self.moved.len()));
         if !self.moved.is_empty() {
             let folder = shown(&self.path);
-            out.push_str(&format!("To free up to {} bytes, delete {folder} yourself.\n", self.frees));
+            let mut has_trouble = false;
+            for it in &self.moved {
+                if it.trouble.is_some() {
+                    has_trouble = true;
+                }
+            }
+            if has_trouble {
+                out.push_str(&format!("DON'T delete {folder}: it may have the last copy of a file. See the warnings.\n"));
+            } else {
+                out.push_str(&format!("To free up to {} bytes, first check that the kept files are still whole.\n", self.frees));
+                out.push_str(&format!("Then delete {folder} yourself.\n"));
+            }
             out.push_str(&format!("To put everything back, run lastcopy --restore {folder}\n"));
         }
         out

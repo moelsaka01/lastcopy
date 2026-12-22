@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 program, output = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 PLACE = "/tmp/demo"
-COLUMNS, ROWS, SIZE = 98, 27, 15
+COLUMNS, ROWS, SIZE = 98, 22, 15
 BACK, TEXT, PROMPT, COMMAND, GOOD = "#11151c", "#c9d1d9", "#7ee787", "#ffffff", "#a5d6ff"
 
 font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", SIZE)
@@ -66,7 +66,7 @@ def say(command, pause, clear=False):
 
 say("find photos -type f | xargs -d '\\n' sha256sum > before.txt", 600)
 say("lastcopy photos", 6000)
-say("lastcopy --quarantine set-aside photos | tail -n 12", 6500, clear=True)
+say("lastcopy --quarantine set-aside photos | tail -n 9", 6500, clear=True)
 say("tail -n 3 set-aside/manifest", 3500)
 say("lastcopy --restore set-aside", 4500, clear=True)
 say("sha256sum -c before.txt", 5000)

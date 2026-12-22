@@ -539,6 +539,32 @@ def folder_swapped_after_the_last_check(d):
     assert tree(f"{d}/in/pair_old") == before  # it was put back into the folder that it came from
 
 
+@test
+def a_move_that_cannot_be_undone(d):
+    """The kept file goes in the last gap, and something takes the moved file's old name. The only copy left is in
+    quarantine, so the program has to say so, and a restore has to bring it back."""
+    for it in "ab":
+        write(f"{d}/in/{it}", b"same" * 5000)
+    keep, extra = sorted((f"{d}/in/{it}" for it in "ab"), key=lambda it: os.stat(it).st_ino)
+    # The first rename waits while the kept file is deleted. The second, which undoes it, is made to fail.
+    running = subprocess.Popen(
+        ["strace", "-qq", "-o", "/dev/null", "-e", "trace=renameat2", "-e",
+         "inject=renameat2:delay_enter=2000000:when=1", "-e", "inject=renameat2:error=EEXIST:when=2",
+         PROGRAM, "--quarantine", f"{d}/q", f"{d}/in"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(1.2)
+    os.remove(keep)
+    out, error = running.communicate(timeout=60)
+    out = out.decode()
+    if "It should have been put back" not in out:  # this strace keeps only the last of two rules for one call
+        assert "so it was put back" in out or "can't be opened again" in out, out
+        print("    NOT COVERED: strace took only one of the two rules")
+        return
+    assert running.returncode == 1 and "DON'T delete" in out and "Then delete" not in out, out
+    assert os.path.exists(f"{d}/q/1") and not os.path.exists(extra)
+    restore(d)
+    assert open(extra, "rb").read() == b"same" * 5000
+
+
 # ---- Names that are taken
 
 @test

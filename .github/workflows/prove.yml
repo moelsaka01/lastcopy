@@ -2,7 +2,7 @@ name: prove
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "docs/**", LICENSE, NOTICE]
   workflow_dispatch:
 permissions:
   contents: read
