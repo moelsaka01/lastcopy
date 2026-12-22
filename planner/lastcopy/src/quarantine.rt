@@ -77,6 +77,13 @@ pub struct Run {
     stopped: Option<String>,
 }
 
+/// It closes two files, and Rattle doesn't promise that closing one ends.
+impl Drop for Run {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
 /// What came of a quarantine, for the report.
 pub struct Moves {
     path: Vec<u8>,
@@ -327,7 +334,9 @@ pub fn carry_out(place: Place, files: &[Found], report: &Report) -> Result<Moves
     for group in &report.planned {
         move_marked(&mut run, files, &group.members, &group.partners, &group.decisions);
     }
-    let Run { moved, mut not_moved, mut stopped, .. } = run;
+    let moved = std::mem::take(&mut run.moved);
+    let mut not_moved = std::mem::take(&mut run.not_moved);
+    let mut stopped = run.stopped.take();
     if moved.len() + not_moved.len() != expected && stopped.is_none() {
         stopped = Some(String::from("internal error: a file was neither moved nor explained"));
     }

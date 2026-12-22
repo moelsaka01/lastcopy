@@ -4,7 +4,7 @@ mod Moving ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
 from Rattle.lastcopy.crate.needs use
-    move_marked-move_out-requires-marked-goal, move_marked-move_out-requires-stays-goal,
+    move_marked-move_out-requires-clause-marked-goal, move_marked-move_out-requires-clause-stays-goal,
     terminated-loop-i-preserved-goal, terminated-returns-goal
 from Rattle.lastcopy.crate.proofs.Planning use inside
 from Rattle.lastcopy.specs use NoZero, is_string
@@ -17,11 +17,11 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- ---- The gate: a file reaches `move_out` only if the plan marked it `Remove`, together with one marked `Keep`.
 
-pub move_marked-move_out-requires-marked {𝓁} : move_marked-move_out-requires-marked-goal {𝓁}
-move_marked-move_out-requires-marked known = known.is_marked-marked.ensures.value known.if-marked.is
+pub move_marked-move_out-requires-clause-marked {𝓁} : move_marked-move_out-requires-clause-marked-goal {𝓁}
+move_marked-move_out-requires-clause-marked known = known.is_marked-marked.ensures.value known.if-marked.is
 
-pub move_marked-move_out-requires-stays {𝓁} : move_marked-move_out-requires-stays-goal {𝓁}
-move_marked-move_out-requires-stays known = known.is_kept-stays.ensures.value known.if-stays.is
+pub move_marked-move_out-requires-clause-stays {𝓁} : move_marked-move_out-requires-clause-stays-goal {𝓁}
+move_marked-move_out-requires-clause-stays known = known.is_kept-stays.ensures.value known.if-stays.is
 
 -- ---- `terminated`
 

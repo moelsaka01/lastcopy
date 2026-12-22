@@ -68,19 +68,19 @@ jobs:
       - name: Speed on 1,000 generated files
         run: python3 .github/speed.py "$RUNNER_TEMP/lastcopy" "$RUNNER_TEMP/speed"
       - name: "Broken on purpose: a planner that removes every copy"
-        if: always() && steps.width.outcome == 'success'
+        if: always() && steps.planner.outcome == 'success'
         run: bash .github/broken.sh remove-every-copy 4 returns-clause-safe returns-clause-useful
       - name: "Broken on purpose: a planner that removes nothing"
-        if: always() && steps.width.outcome == 'success'
+        if: always() && steps.planner.outcome == 'success'
         run: bash .github/broken.sh keep-everything 3 returns-clause-useful
       - name: "Broken on purpose: groups whose sizes aren't checked"
-        if: always() && steps.width.outcome == 'success'
+        if: always() && steps.planner.outcome == 'success'
         run: bash .github/broken.sh any-size 14 returns
       - name: "Broken on purpose: moving files that the plan didn't mark"
-        if: always() && steps.width.outcome == 'success'
+        if: always() && steps.planner.outcome == 'success'
         run: bash .github/broken.sh move-everything 0 is_marked-returns
       - name: "Broken on purpose: a false lemma that no goal uses"
-        if: always() && steps.width.outcome == 'success'
+        if: always() && steps.planner.outcome == 'success'
         run: |
           mkdir -p "$RUNNER_TEMP/bogus"
           cp -r planner/lastcopy "$RUNNER_TEMP/bogus/lastcopy"
