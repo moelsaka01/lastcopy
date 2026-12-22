@@ -33,7 +33,21 @@ def measure(name, folder):
           f"which would free {report['would_free'] / 1e6:.1f} MB")
 
 
+def measure_moves(name, folder):
+    """Each time into a new quarantine, and back again."""
+    out, back = [], []
+    for i in range(3):
+        for words, times in ((["--quarantine", f"{WORK}/q{i}", folder], out), (["--restore", f"{WORK}/q{i}"], back)):
+            start = time.perf_counter()
+            done = subprocess.run([PROGRAM, "--json", *words], capture_output=True)
+            times.append(time.perf_counter() - start)
+            assert done.returncode == 0, done
+    print(f"{name}: scanning and moving 300 files, median {statistics.median(out) * 1000:.0f} ms; "
+          f"putting them back, {statistics.median(back) * 1000:.0f} ms")
+
+
 make(f"{WORK}/mixed", lambda chance: int(min(5e6, max(100, chance.lognormvariate(10.5, 1.5)))), 300)
 measure("mixed sizes, 300 copies", f"{WORK}/mixed")
+measure_moves("mixed sizes", f"{WORK}/mixed")
 make(f"{WORK}/equal", lambda chance: 65536, 300)
 measure("all of one size, 300 copies", f"{WORK}/equal")

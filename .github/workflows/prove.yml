@@ -92,7 +92,7 @@ jobs:
         run: bash .github/broken.sh any-size 14 returns
       - name: "Broken on purpose: moving files that the plan didn't mark"
         if: always() && steps.planner.outcome == 'success'
-        run: bash .github/broken.sh move-everything 0 is_marked-returns
+        run: bash .github/broken.sh move-everything 0 returns
       - name: "Broken on purpose: a false lemma that no goal uses"
         if: always() && steps.planner.outcome == 'success'
         run: |

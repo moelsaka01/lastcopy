@@ -348,6 +348,48 @@ def killed_at_every_step_of_restore(d):
 
 
 @test
+def power_cut_at_every_write_sync_and_move(d):
+    """Stops the program on a small ext4 disk, copies the disk as it is, without what Linux still holds in memory, and
+    goes on from the copy. This is close to a power cut, but no test of a real disk's own cache."""
+    make_small(f"{d}/all")
+    run("--quarantine", f"{d}/all/q", f"{d}/all/in", before=["strace", "-qq", "-o", f"{d}/log"])
+    calls = [it for it in calls_of(f"{d}/log", "mkdir") if it[0] in ("mkdir", "write", "fsync", "renameat2")]
+    subprocess.run(["truncate", "-s", "8M", f"{d}/empty.img"], check=True)
+    owner = f"root_owner={os.getuid()}:{os.getgid()}"
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-E", owner, f"{d}/empty.img"], check=True)
+
+    def mount(image, at):
+        subprocess.run(["sudo", "mount", "-o", "loop", image, at], check=True)
+
+    def one(at, name, count):
+        os.makedirs(f"{at}/disk")
+        shutil.copyfile(f"{d}/empty.img", f"{at}/image")
+        mount(f"{at}/image", f"{at}/disk")
+        try:
+            before = make_small(f"{at}/disk")
+            subprocess.run(["sync", "-f", f"{at}/disk"], check=True)
+            killed_before(name, count, "--quarantine", f"{at}/disk/q", f"{at}/disk/in")
+            shutil.copyfile(f"{at}/image", f"{at}/after")
+        finally:
+            subprocess.run(["sudo", "umount", f"{at}/disk"], check=True)
+        mount(f"{at}/after", f"{at}/disk")
+        try:
+            moved = check_nothing_lost(before, f"{at}/disk/in", f"{at}/disk/q")
+            lines = len(manifest(f"{at}/disk/q"))
+            if os.path.isdir(f"{at}/disk/q"):
+                restore_and_check(f"{at}/disk", before)
+            assert tree(f"{at}/disk/in") == before
+        finally:
+            subprocess.run(["sudo", "umount", f"{at}/disk"], check=True)
+        return lines, moved
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        states = list(pool.map(lambda it: one(f"{d}/{it[0]}", *it[1]), enumerate(calls)))
+    seen = {it: states.count(it) for it in sorted(set(states))}
+    print(f"    power cut before each of {len(calls)} calls; (lines on the disk, files moved): times seen:", seen)
+    assert all(moved <= lines for lines, moved in seen) and any(moved for _, moved in seen)
+
+
+@test
 def a_last_line_that_is_cut_off(d):
     """What a power cut could leave of a line that was never synced, so its file was never moved."""
     before = make_small(d)
@@ -362,7 +404,7 @@ def a_last_line_that_is_cut_off(d):
         os.remove(f"{d}.cut/q/manifest")
         write(f"{d}.cut/q/manifest", data[:end])
         # Its lines have the paths of the first folder, so files come back there.
-        report = json.loads(run("--json", "--restore", f"{d}.cut/q", status=0 if end >= start else 0).stdout)
+        report = json.loads(run("--json", "--restore", f"{d}.cut/q", status=0).stdout)
         assert report["last_line_is_cut"] is (end not in (0, start)), (end, report)
         assert len(report["restored"]) == (2 if end >= start else 0), (end, report)
         for it in report["restored"]:
@@ -470,7 +512,10 @@ def changed(moment, name):
         missing = set(after) - set(now)
         assert len(missing) == 1 and b"steady" in next(iter(missing)), missing
         assert all(now[path] == after[path] for path in now), "SOMETHING CHANGED"
-        done = restore(d, status=1 if name == "extra_gone" else 0)
+        # A file that was gone before its line was written has no line, so a restore doesn't miss it.
+        is_missed = name == "extra_gone" and moment != "before_the_check"
+        done = restore(d, status=1 if is_missed else 0)
+        assert [os.path.realpath(it["path"]) for it in done["problems"]] == ([os.path.realpath(extra)] if is_missed else [])
         assert tree(f"{d}/in") == after and len(done["restored"]) == 1
         print(f"    {moment}, {name}: {it['why'].replace(d, '')}")
     body.__name__ = f"{name}_{moment}"
