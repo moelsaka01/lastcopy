@@ -204,6 +204,10 @@ copy was gone. This is what the unproved code does about it now, and CI tests it
   random series of runs, restores, copies and renames, and checks after each step that every content has a copy outside
   all quarantine folders.
 
+CI also runs these tests on a program that doesn't know quarantine folders
+([patch](broken/blind-to-quarantines.patch)). The proof still accepts that program, since it is about one scan only. The
+tests have to find the lost copies.
+
 What can still lose the last copy:
 
 - **A manifest that is deleted, renamed or moved away.** Then nothing shows that the folder is a quarantine. A later scan
