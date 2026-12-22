@@ -17,7 +17,7 @@ cmp <(sed '/Used between/,$d' planner/lastcopy/specs/Lib.antt) <(sed '/Used betw
 echo "The public claim is the same text."
 
 status=0
-rattle-run --unproved "$work/lastcopy" || status=$?
+rattle-run --unproved "$work/lastcopy" -- --self-test || status=$?
 echo "The broken program exits with $status (expected $expected)."
 test "$status" = "$expected"
 

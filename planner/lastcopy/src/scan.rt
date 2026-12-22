@@ -1,0 +1,692 @@
+//! UNPROVED. Nothing here is proved to do what its comments say.
+//!
+//! It lists files, reads them, and hands them to the proved planner one size at a time. If it gets an identity, a
+//! size or a byte wrong, the claim is about the wrong list. Rattle does check that this code has no undefined
+//! behavior, as it does for every function of a proved program. That isn't a claim that it is right.
+//!
+//! It is read-only: `open_to_read` is the only place that opens a file. No code here can write to, delete, move,
+//! rename or create one. CI checks that against the system calls that the program makes.
+
+#![dialect(Rust)]
+
+mod report;
+
+use crate::{Decision, Entry, Listing, can_begin, plan_next, same_bytes};
+use report::{LeftOut, Problem, Report, Set, Skipped, Victim};
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const O_NONBLOCK: i32 = 0o4000;
+const O_NOFOLLOW: i32 = 0o400000;
+
+/// Linux's error for opening a symbolic link with `O_NOFOLLOW`.
+const ELOOP: i32 = 40;
+
+const USUAL_LIMIT: u64 = 1024 * 1024 * 1024;
+
+const COMPLETE: u8 = 0;
+const INCOMPLETE: u8 = 1;
+const FAILED: u8 = 2;
+
+const USAGE: &str = "usage: lastcopy [--json] [--memory-limit SIZE] FOLDER...
+
+Finds files with identical bytes, and says which could be removed. It only reads: it never deletes, moves, renames
+or changes a file, and it has no option that does.
+
+  --json               print one JSON object
+  --memory-limit SIZE  hold at most this many bytes of file contents at once, as 500M or 2G (default: 1G)
+  --self-test          run the planner on a small built-in sample
+
+It exits with 0 if it looked at everything, 1 if something was left out, and 2 if it failed.
+";
+
+struct Options {
+    json: bool,
+    limit: u64,
+    roots: Vec<Vec<u8>>,
+}
+
+/// What `stat` says of a file. If any of it differs later, the file changed.
+pub struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+pub struct Found {
+    pub path: Vec<u8>,
+    /// The identity of the folder that it is in. With its name, that tells two links from one path given twice.
+    parent: u128,
+    stamp: Stamp,
+    /// How many names the file has, wherever they are.
+    links: u64,
+}
+
+struct Folder {
+    path: Vec<u8>,
+    identity: u128,
+}
+
+/// A file that changed between two listings of it, so its size's group can't be planned.
+struct Unsteady {
+    size: u64,
+    file: usize,
+    why: &'static str,
+}
+
+enum Reading {
+    Whole(Vec<u8>),
+    Changed(String),
+    Failed(String),
+}
+
+#[partial]
+#[unconfined]
+pub fn run() -> u8 {
+    let mut arguments = Vec::new();
+    let mut words = env::args_os();
+    let _program = words.next();
+    while let Some(word) = words.next() {
+        arguments.push(word.into_vec());
+    }
+    if arguments.len() == 1 && is(&arguments[0], "--self-test") {
+        return crate::self_test();
+    }
+    if arguments.len() == 1 && is(&arguments[0], "--help") {
+        return if print(USAGE) { COMPLETE } else { FAILED };
+    }
+
+    let options = match parse(arguments) {
+        Ok(options) => options,
+        Err(message) => {
+            complain(&message);
+            complain(USAGE);
+            return FAILED;
+        }
+    };
+
+    let mut report = Report::new(options.limit);
+    let files = find(&options.roots, &mut report);
+    if let Err(message) = plan_all(&files, options.limit, &mut report) {
+        complain(&message);
+        return FAILED;
+    }
+    let text = if options.json { report.to_json(&files) } else { report.to_text(&files) };
+    if !print(&text) {
+        return FAILED;
+    }
+    if report.is_complete() { COMPLETE } else { INCOMPLETE }
+}
+
+// ---- The command line
+
+#[partial]
+fn is(word: &[u8], text: &str) -> bool {
+    word == text.as_bytes()
+}
+
+#[partial]
+fn parse(arguments: Vec<Vec<u8>>) -> Result<Options, String> {
+    let mut options = Options { json: false, limit: USUAL_LIMIT, roots: Vec::new() };
+    let mut takes_limit = false;
+    let mut only_paths = false;
+    for word in arguments {
+        if takes_limit {
+            takes_limit = false;
+            options.limit = match size_of(&word) {
+                Some(limit) => limit,
+                None => return Err(String::from("lastcopy: the memory limit has to be a size, such as 500M\n")),
+            };
+        } else if !only_paths && is(&word, "--") {
+            only_paths = true;
+        } else if !only_paths && is(&word, "--json") {
+            options.json = true;
+        } else if !only_paths && is(&word, "--memory-limit") {
+            takes_limit = true;
+        } else if !only_paths && !word.is_empty() && word[0] == b'-' {
+            return Err(format!("lastcopy: unknown option {}\n", report::shown(&word)));
+        } else if word.is_empty() {
+            return Err(String::from("lastcopy: a path is empty\n"));
+        } else {
+            options.roots.push(without_last_slashes(word));
+        }
+    }
+    if takes_limit {
+        return Err(String::from("lastcopy: --memory-limit needs a size\n"));
+    }
+    if options.roots.is_empty() {
+        return Err(String::from("lastcopy: name at least one folder\n"));
+    }
+    Ok(options)
+}
+
+/// Linux follows a link that has a slash after it.
+#[partial]
+fn without_last_slashes(mut path: Vec<u8>) -> Vec<u8> {
+    while path.len() > 1 && path[path.len() - 1] == b'/' {
+        let _slash = path.pop();
+    }
+    path
+}
+
+#[partial]
+fn size_of(word: &[u8]) -> Option<u64> {
+    let mut number: u64 = 0;
+    let mut digits = 0;
+    let mut i = 0;
+    while i < word.len() {
+        let byte = word[i];
+        i += 1;
+        if byte >= b'0' && byte <= b'9' {
+            number = number.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+            digits += 1;
+            continue;
+        }
+        let unit: u64 = match byte {
+            b'K' => 1024,
+            b'M' => 1024 * 1024,
+            b'G' => 1024 * 1024 * 1024,
+            _ => return None,
+        };
+        if digits == 0 || i != word.len() {
+            return None;
+        }
+        return number.checked_mul(unit);
+    }
+    if digits == 0 { None } else { Some(number) }
+}
+
+#[partial]
+#[unconfined]
+fn print(text: &str) -> bool {
+    let mut out = io::stdout();
+    if out.write_all(text.as_bytes()).is_err() {
+        return false;
+    }
+    out.flush().is_ok()
+}
+
+#[partial]
+#[unconfined]
+fn complain(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
+}
+
+// ---- Finding files. Symbolic links aren't followed, and each root stays on its own file system.
+
+#[partial]
+fn to_os(path: &[u8]) -> OsString {
+    OsString::from_vec(path.to_vec())
+}
+
+#[partial]
+fn identity(device: u64, inode: u64) -> u128 {
+    (device as u128) * 0x1_0000_0000_0000_0000 + inode as u128
+}
+
+#[partial]
+fn identity_of(status: &Metadata) -> u128 {
+    identity(status.dev(), status.ino())
+}
+
+#[partial]
+fn stamp_of(status: &Metadata) -> Stamp {
+    Stamp {
+        device: status.dev(),
+        inode: status.ino(),
+        size: status.len(),
+        modified: (status.mtime(), status.mtime_nsec()),
+        changed: (status.ctime(), status.ctime_nsec()),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn find(roots: &[Vec<u8>], report: &mut Report) -> Vec<Found> {
+    let mut files = Vec::new();
+    for root in roots {
+        let status = match fs::symlink_metadata(to_os(root)) {
+            Ok(status) => status,
+            Err(error) => {
+                report.errors.push(Problem { path: root.clone(), error: format!("{error}") });
+                continue;
+            }
+        };
+        let device = status.dev();
+        let mut pending = Vec::new();
+        visit(root.clone(), folder_around(root), &status, device, &mut files, &mut pending, report);
+        while let Some(folder) = pending.pop() {
+            list(folder, device, &mut files, &mut pending, report);
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files
+}
+
+/// The identity of the folder that a root is in, or 0 if that can't be told.
+#[partial]
+#[unconfined]
+fn folder_around(root: &[u8]) -> u128 {
+    let start = name_start(root);
+    let folder = if start == 0 {
+        String::from(".").into_bytes()
+    } else {
+        without_last_slashes(root[..start].to_vec())
+    };
+    match fs::metadata(to_os(&folder)) {
+        Ok(status) => identity_of(&status),
+        Err(_) => 0,
+    }
+}
+
+/// Where the last part of a path starts.
+#[partial]
+fn name_start(path: &[u8]) -> usize {
+    let mut start = path.len();
+    while start > 0 && path[start - 1] != b'/' {
+        start -= 1;
+    }
+    start
+}
+
+#[partial]
+fn joined(folder: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = folder.to_vec();
+    if path.len() > 0 && path[path.len() - 1] != b'/' {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+#[partial]
+fn visit(
+    path: Vec<u8>,
+    parent: u128,
+    status: &Metadata,
+    device: u64,
+    files: &mut Vec<Found>,
+    pending: &mut Vec<Folder>,
+    report: &mut Report,
+) {
+    if status.is_symlink() {
+        report.skipped.push(Skipped { path, reason: "symbolic link" });
+    } else if status.dev() != device {
+        report.skipped.push(Skipped { path, reason: "on another file system" });
+    } else if status.is_dir() {
+        pending.push(Folder { path, identity: identity_of(status) });
+    } else if !status.is_file() {
+        report.skipped.push(Skipped { path, reason: "special file" });
+    } else if status.len() == 0 {
+        report.skipped.push(Skipped { path, reason: "empty file" });
+    } else {
+        files.push(Found { path, parent, stamp: stamp_of(status), links: status.nlink() });
+    }
+}
+
+#[partial]
+#[unconfined]
+fn list(folder: Folder, device: u64, files: &mut Vec<Found>, pending: &mut Vec<Folder>, report: &mut Report) {
+    let entries = match fs::read_dir(to_os(&folder.path)) {
+        Ok(entries) => entries,
+        Err(error) => {
+            report.errors.push(Problem { path: folder.path, error: format!("{error}") });
+            return;
+        }
+    };
+
+    let mut seen = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let path = joined(&folder.path, &entry.file_name().into_vec());
+                match entry.metadata() {
+                    Ok(status) => seen.push((path, status)),
+                    Err(error) => report.errors.push(Problem { path, error: format!("{error}") }),
+                }
+            }
+            Err(error) => report.errors.push(Problem {
+                path: folder.path.clone(),
+                error: format!("only part of this folder could be listed: {error}"),
+            }),
+        }
+    }
+
+    // `read_dir` would follow a link that took the folder's place.
+    let is_same = match fs::symlink_metadata(to_os(&folder.path)) {
+        Ok(status) => status.is_dir() && identity_of(&status) == folder.identity,
+        Err(_) => false,
+    };
+    if !is_same {
+        let error = String::from("this folder was replaced while it was being listed, so nothing in it was used");
+        report.errors.push(Problem { path: folder.path, error });
+        return;
+    }
+    for (path, status) in seen {
+        visit(path, folder.identity, &status, device, files, pending, report);
+    }
+}
+
+// ---- Noticing changes
+
+#[partial]
+fn difference(before: &Stamp, after: &Stamp) -> Option<&'static str> {
+    if before.device != after.device || before.inode != after.inode {
+        return Some("it was replaced by another file");
+    }
+    if before.size != after.size {
+        return Some("its size changed");
+    }
+    if before.modified.0 != after.modified.0 || before.modified.1 != after.modified.1 {
+        return Some("its modification time changed");
+    }
+    if before.changed.0 != after.changed.0 || before.changed.1 != after.changed.1 {
+        return Some("its contents, links or permissions changed");
+    }
+    None
+}
+
+/// The only function that opens a file. If a named pipe took the file's place, it doesn't wait for a writer.
+#[partial]
+#[unconfined]
+fn open_to_read(path: &[u8]) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(to_os(path))
+}
+
+/// Gives a file's bytes only if all of them were read, and nothing about the file changed since it was found.
+#[partial]
+#[unconfined]
+fn read_whole(found: &Found) -> Reading {
+    let mut file = match open_to_read(&found.path) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.raw_os_error() == Some(ELOOP) {
+                return Reading::Changed(String::from("it was replaced by a symbolic link"));
+            }
+            if error.kind() == ErrorKind::NotFound {
+                return Reading::Changed(String::from("it is gone"));
+            }
+            return Reading::Failed(format!("{error}"));
+        }
+    };
+    if let Some(problem) = compare_now(&file, found) {
+        return problem;
+    }
+
+    let size = found.stamp.size as usize;
+    let mut bytes = vec![0u8; size];
+    let mut filled = 0;
+    while filled < size {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => return Reading::Changed(String::from("it got shorter while it was being read")),
+            Ok(count) => filled += count,
+            Err(error) => {
+                if error.kind() != ErrorKind::Interrupted {
+                    return Reading::Failed(format!("only part of it could be read: {error}"));
+                }
+            }
+        }
+    }
+    let mut beyond = [0u8; 1];
+    loop {
+        match file.read(&mut beyond) {
+            Ok(0) => break,
+            Ok(_) => return Reading::Changed(String::from("it got longer while it was being read")),
+            Err(error) => {
+                if error.kind() != ErrorKind::Interrupted {
+                    return Reading::Failed(format!("its end could not be read: {error}"));
+                }
+            }
+        }
+    }
+
+    match compare_now(&file, found) {
+        Some(problem) => problem,
+        None => Reading::Whole(bytes),
+    }
+}
+
+/// `None` if the open file is as it was when it was found.
+#[partial]
+#[unconfined]
+fn compare_now(file: &File, found: &Found) -> Option<Reading> {
+    match file.metadata() {
+        Ok(status) => match difference(&found.stamp, &stamp_of(&status)) {
+            Some(why) => Some(Reading::Changed(String::from(why))),
+            None => None,
+        },
+        Err(error) => Some(Reading::Failed(format!("{error}"))),
+    }
+}
+
+// ---- Planning, one size at a time
+
+struct Index {
+    rows: Vec<Listing>,
+    /// Which row each file has.
+    places: Vec<usize>,
+    unsteady: Vec<Unsteady>,
+}
+
+/// Gives each identity one row. If two listings of a file differ, it notes that.
+#[partial]
+fn index_of(files: &[Found]) -> Index {
+    let mut order = Vec::new();
+    for i in 0..files.len() {
+        order.push((identity(files[i].stamp.device, files[i].stamp.inode), i));
+    }
+    order.sort();
+
+    let mut index = Index { rows: Vec::new(), places: vec![0usize; files.len()], unsteady: Vec::new() };
+    let mut first = 0;
+    let mut last = None;
+    for (who, i) in order {
+        if last != Some(who) {
+            index.rows.push(Listing { identity: who, size: files[i].stamp.size as usize });
+            first = i;
+            last = Some(who);
+        } else if let Some(why) = difference(&files[first].stamp, &files[i].stamp) {
+            index.unsteady.push(Unsteady { size: files[first].stamp.size, file: i, why });
+            index.unsteady.push(Unsteady { size: files[i].stamp.size, file: i, why });
+        }
+        index.places[i] = index.rows.len() - 1;
+    }
+    index
+}
+
+#[partial]
+#[unconfined]
+fn plan_all(files: &[Found], limit: u64, report: &mut Report) -> Result<(), String> {
+    let index = index_of(files);
+    if !can_begin(&index.rows) {
+        return Err(String::from("lastcopy: internal error: the index of the scan is out of order\n"));
+    }
+
+    // The largest size comes first. Files are in the order of their paths, and so is each group.
+    let mut order = Vec::new();
+    for i in 0..files.len() {
+        order.push((u64::MAX - files[i].stamp.size, i));
+    }
+    order.sort();
+
+    let mut bound = usize::MAX;
+    let mut start = 0;
+    while start < order.len() {
+        let mut group = Vec::new();
+        let mut end = start;
+        while end < order.len() && order[end].0 == order[start].0 {
+            group.push(order[end].1);
+            end += 1;
+        }
+        bound = plan_group(files, &index, group, bound, limit, report)?;
+        start = end;
+    }
+    Ok(())
+}
+
+/// Plans one group, or notes why it is left out. It gives the bound for the next one.
+#[partial]
+#[unconfined]
+fn plan_group(
+    files: &[Found],
+    index: &Index,
+    group: Vec<usize>,
+    bound: usize,
+    limit: u64,
+    report: &mut Report,
+) -> Result<usize, String> {
+    let size = files[group[0]].stamp.size;
+    for it in &index.unsteady {
+        if it.size == size {
+            let why = format!("{} was listed twice, and in between {}", report::shown(&files[it.file].path), it.why);
+            report.left_out.push(LeftOut { reason: "changed", why, size, files: group });
+            return Ok(bound);
+        }
+    }
+
+    // A file with a size of its own has no copy, so it isn't even read.
+    let mut is_alone = true;
+    for &i in &group {
+        if index.places[i] != index.places[group[0]] {
+            is_alone = false;
+        }
+    }
+    if is_alone {
+        report.without_copy += group.len();
+        return Ok(bound);
+    }
+
+    let needed = (size as u128) * (group.len() as u128);
+    if needed > limit as u128 {
+        let why = format!("its {} files need {needed} bytes, and the limit is {limit}", group.len());
+        report.left_out.push(LeftOut { reason: "over the memory limit", why, size, files: group });
+        return Ok(bound);
+    }
+
+    let mut entries = Vec::new();
+    let mut places = Vec::new();
+    let mut used = Vec::new();
+    let mut change = None;
+    for &i in &group {
+        match read_whole(&files[i]) {
+            Reading::Whole(contents) => {
+                entries.push(Entry { identity: index.rows[index.places[i]].identity, contents });
+                places.push(index.places[i]);
+                used.push(i);
+            }
+            Reading::Failed(error) => report.errors.push(Problem { path: files[i].path.clone(), error }),
+            Reading::Changed(why) => {
+                change = Some(format!("{}: {why}", report::shown(&files[i].path)));
+                break;
+            }
+        }
+    }
+    // The first files may have changed while the last were being read, and a path may lead elsewhere by now.
+    if change.is_none() {
+        for &i in &used {
+            let why = match fs::symlink_metadata(to_os(&files[i].path)) {
+                Ok(status) => match difference(&files[i].stamp, &stamp_of(&status)) {
+                    Some(why) => String::from(why),
+                    None => continue,
+                },
+                Err(error) => format!("it can't be found again: {error}"),
+            };
+            change = Some(format!("{}: {why}", report::shown(&files[i].path)));
+            break;
+        }
+    }
+    if let Some(why) = change {
+        report.left_out.push(LeftOut { reason: "changed", why, size, files: group });
+        return Ok(bound);
+    }
+
+    let decisions = match plan_next(&index.rows, &places, bound, size as usize, &entries) {
+        Some(decisions) => decisions,
+        None => {
+            let why = String::from("the planner refused it: one file was read twice, with different bytes");
+            report.left_out.push(LeftOut { reason: "changed", why, size, files: group });
+            return Ok(bound);
+        }
+    };
+    explain(files, &entries, &used, &places, &decisions, size, report)?;
+    Ok(size as usize)
+}
+
+// ---- Explaining a plan
+
+/// Finds which kept file has the bytes of each removed one. The plan promises that there is one, so it is an
+/// error if not.
+#[partial]
+fn explain(
+    files: &[Found],
+    entries: &[Entry],
+    used: &[usize],
+    places: &[usize],
+    decisions: &[Decision],
+    size: u64,
+    report: &mut Report,
+) -> Result<(), String> {
+    let mut is_done = vec![false; entries.len()];
+    for k in 0..entries.len() {
+        if is_done[k] || crate::removes(&decisions[k]) {
+            continue;
+        }
+        let mut keep = Vec::new();
+        let mut extra = Vec::new();
+        for j in 0..entries.len() {
+            if is_done[j] || !same_bytes(&entries[k].contents, &entries[j].contents) {
+                continue;
+            }
+            is_done[j] = true;
+            if crate::removes(&decisions[j]) {
+                extra.push((places[j], used[j]));
+            } else {
+                add_path(files, &mut keep, used[j]);
+            }
+        }
+        if extra.is_empty() {
+            report.without_copy += keep.len();
+            continue;
+        }
+
+        extra.sort();
+        let mut victims = Vec::new();
+        let mut i = 0;
+        while i < extra.len() {
+            let place = extra[i].0;
+            let mut paths = Vec::new();
+            while i < extra.len() && extra[i].0 == place {
+                add_path(files, &mut paths, extra[i].1);
+                i += 1;
+            }
+            let unseen = files[paths[0]].links.saturating_sub(paths.len() as u64);
+            victims.push(Victim { paths, frees: if unseen == 0 { size } else { 0 }, unseen });
+        }
+        report.sets.push(Set { size, keep, victims });
+    }
+
+    for done in is_done {
+        if !done {
+            return Err(String::from("lastcopy: internal error: a file was removed with no kept copy\n"));
+        }
+    }
+    Ok(())
+}
+
+/// Adds a file's path, unless the same name in the same folder is there already.
+#[partial]
+fn add_path(files: &[Found], paths: &mut Vec<usize>, file: usize) {
+    let path = &files[file].path;
+    for &other in paths.iter() {
+        let there = &files[other].path;
+        if files[other].parent == files[file].parent && there[name_start(there)..] == path[name_start(path)..] {
+            return;
+        }
+    }
+    paths.push(file);
+}

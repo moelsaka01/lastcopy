@@ -1,0 +1,270 @@
+//! UNPROVED. Turns a plan into text or JSON.
+
+#![dialect(Rust)]
+
+use crate::scan::Found;
+
+pub struct Problem {
+    pub path: Vec<u8>,
+    pub error: String,
+}
+
+pub struct Skipped {
+    pub path: Vec<u8>,
+    pub reason: &'static str,
+}
+
+/// Files of one size that got no plan.
+pub struct LeftOut {
+    pub reason: &'static str,
+    pub why: String,
+    pub size: u64,
+    pub files: Vec<usize>,
+}
+
+/// One file that could be removed, by all of its names that were found.
+pub struct Victim {
+    pub paths: Vec<usize>,
+    pub frees: u64,
+    /// How many more names it has. While one is left, nothing is freed.
+    pub unseen: u64,
+}
+
+/// Files with identical bytes. `keep` has the names of the one that is kept.
+pub struct Set {
+    pub size: u64,
+    pub keep: Vec<usize>,
+    pub victims: Vec<Victim>,
+}
+
+pub struct Report {
+    limit: u64,
+    pub sets: Vec<Set>,
+    pub left_out: Vec<LeftOut>,
+    pub errors: Vec<Problem>,
+    pub skipped: Vec<Skipped>,
+    pub without_copy: usize,
+}
+
+impl Report {
+    #[partial]
+    pub fn new(limit: u64) -> Report {
+        Report {
+            limit,
+            sets: Vec::new(),
+            left_out: Vec::new(),
+            errors: Vec::new(),
+            skipped: Vec::new(),
+            without_copy: 0,
+        }
+    }
+
+    #[partial]
+    pub fn is_complete(&self) -> bool {
+        self.left_out.is_empty() && self.errors.is_empty()
+    }
+
+    #[partial]
+    fn removable(&self) -> usize {
+        let mut count = 0;
+        for set in &self.sets {
+            count += set.victims.len();
+        }
+        count
+    }
+
+    #[partial]
+    fn freed(&self) -> u64 {
+        let mut sum: u64 = 0;
+        for set in &self.sets {
+            for victim in &set.victims {
+                sum = sum.saturating_add(victim.frees);
+            }
+        }
+        sum
+    }
+
+    #[partial]
+    pub fn to_text(&self, files: &[Found]) -> String {
+        let mut out = String::from("This is only a plan. Nothing was deleted, moved or changed.\n");
+        for set in &self.sets {
+            out.push_str(&format!("\nIdentical files of {} bytes\n", set.size));
+            for &file in &set.keep {
+                out.push_str(&format!("  keep             {}\n", shown(&files[file].path)));
+            }
+            for victim in &set.victims {
+                for &file in &victim.paths {
+                    out.push_str(&format!("  could be removed {}\n", shown(&files[file].path)));
+                }
+                if victim.unseen > 0 {
+                    out.push_str(&format!(
+                        "                   frees nothing: this file has {} more hard link(s) that this scan didn't see\n",
+                        victim.unseen,
+                    ));
+                } else if victim.paths.len() > 1 {
+                    out.push_str(&format!(
+                        "                   frees {} bytes once all {} names are removed\n",
+                        victim.frees,
+                        victim.paths.len(),
+                    ));
+                } else {
+                    out.push_str(&format!("                   frees {} bytes\n", victim.frees));
+                }
+            }
+        }
+
+        if !self.left_out.is_empty() {
+            out.push_str("\nLeft out of the plan\n");
+        }
+        for group in &self.left_out {
+            out.push_str(&format!("  the files of {} bytes, {}: {}\n", group.size, group.reason, group.why));
+            for &file in &group.files {
+                out.push_str(&format!("    {}\n", shown(&files[file].path)));
+            }
+        }
+        if !self.errors.is_empty() {
+            out.push_str("\nCould not be read\n");
+        }
+        for problem in &self.errors {
+            out.push_str(&format!("  {}: {}\n", shown(&problem.path), problem.error));
+        }
+        if !self.skipped.is_empty() {
+            out.push_str("\nSkipped\n");
+        }
+        for skipped in &self.skipped {
+            out.push_str(&format!("  {}: {}\n", shown(&skipped.path), skipped.reason));
+        }
+
+        out.push_str(&format!(
+            "\n{} file(s) could be removed, which would free {} bytes. Nothing was deleted.\n",
+            self.removable(),
+            self.freed(),
+        ));
+        if !self.is_complete() {
+            out.push_str("This plan is incomplete: see what was left out or could not be read.\n");
+        }
+        out
+    }
+
+    #[partial]
+    pub fn to_json(&self, files: &[Found]) -> String {
+        let mut out = String::from("{\"nothing_was_deleted\":true,");
+        out.push_str(&format!("\"complete\":{},\"memory_limit\":{},", self.is_complete(), self.limit));
+        out.push_str(&format!("\"files_looked_at\":{},", self.counted()));
+        out.push_str(&format!("\"could_be_removed\":{},\"would_free\":{},\"sets\":[", self.removable(), self.freed()));
+        let mut comma = "";
+        for set in &self.sets {
+            out.push_str(&format!("{comma}{{\"size\":{},\"keep\":", set.size));
+            push_paths(&mut out, files, &set.keep);
+            out.push_str(",\"could_remove\":[");
+            let mut inner = "";
+            for victim in &set.victims {
+                out.push_str(&format!("{inner}{{\"names\":"));
+                push_paths(&mut out, files, &victim.paths);
+                out.push_str(&format!(",\"would_free\":{},\"unseen_links\":{}}}", victim.frees, victim.unseen));
+                inner = ",";
+            }
+            out.push_str("]}");
+            comma = ",";
+        }
+
+        out.push_str("],\"left_out\":[");
+        comma = "";
+        for group in &self.left_out {
+            let (reason, why) = (quoted(group.reason), quoted(&group.why));
+            out.push_str(&format!("{comma}{{\"reason\":{reason},\"why\":{why},\"size\":{},\"files\":", group.size));
+            push_paths(&mut out, files, &group.files);
+            out.push_str("}");
+            comma = ",";
+        }
+        out.push_str("],\"errors\":[");
+        comma = "";
+        for problem in &self.errors {
+            out.push_str(&format!("{comma}{{{},\"error\":{}}}", path_fields(&problem.path), quoted(&problem.error)));
+            comma = ",";
+        }
+        out.push_str("],\"skipped\":[");
+        comma = "";
+        for skipped in &self.skipped {
+            out.push_str(&format!("{comma}{{{},\"reason\":{}}}", path_fields(&skipped.path), quoted(skipped.reason)));
+            comma = ",";
+        }
+        out.push_str("]}\n");
+        out
+    }
+
+    /// How many paths are in a set or have no copy.
+    #[partial]
+    fn counted(&self) -> usize {
+        let mut count = self.without_copy;
+        for set in &self.sets {
+            count += set.keep.len();
+            for victim in &set.victims {
+                count += victim.paths.len();
+            }
+        }
+        count
+    }
+}
+
+#[partial]
+fn push_paths(out: &mut String, files: &[Found], paths: &[usize]) {
+    out.push_str("[");
+    let mut comma = "";
+    for &file in paths {
+        out.push_str(&format!("{comma}{{{}}}", path_fields(&files[file].path)));
+        comma = ",";
+    }
+    out.push_str("]");
+}
+
+/// A path may be any bytes. If it isn't UTF-8, `path` is only for reading, and `path_hex` has the bytes.
+#[partial]
+fn path_fields(path: &[u8]) -> String {
+    let mut fields = format!("\"path\":{}", quoted(&String::from_utf8_lossy(path)));
+    if std::str::from_utf8(path).is_err() {
+        fields.push_str(",\"path_hex\":\"");
+        for &byte in path {
+            fields.push_str(&format!("{byte:02x}"));
+        }
+        fields.push_str("\"");
+    }
+    fields
+}
+
+#[partial]
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+            out.push(c);
+        } else if (c as u32) < 0x20 || (c as u32) == 0x7f {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A path for a terminal: what could move the cursor or reverse the text is spelled out.
+#[partial]
+pub fn shown(path: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(path).chars() {
+        let code = c as u32;
+        let is_hidden = code < 0x20
+            || (code >= 0x7f && code < 0xa0)
+            || (code >= 0x200e && code <= 0x200f)
+            || (code >= 0x202a && code <= 0x202e)
+            || (code >= 0x2066 && code <= 0x2069);
+        if is_hidden {
+            out.push_str(&format!("\\u{{{code:x}}}"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

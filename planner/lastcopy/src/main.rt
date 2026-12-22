@@ -1,9 +1,13 @@
-//! Plans which duplicate files to remove. It never opens or deletes a file.
+//! Plans which duplicate files to remove. It never deletes, moves or changes a file.
 //!
-//! The claim is `plan`'s contract. Its words are defined at the top of `specs/Lib.antt`.
+//! This file is the proved part. The claim is `plan`'s contract, and `plan_next`'s says that it still holds when a
+//! scan is planned one size at a time. Their words are defined at the top of `specs/Lib.antt`.
+//! `scan.rt` lists and reads the files, and `scan/report.rt` prints the plan. Both are UNPROVED.
 
 #![targets("x86_64-linux")]
 #![total]
+
+mod scan;
 
 /// One line of a scan. `identity` names the file itself, not its path: on Linux it is the device number
 /// times 2^64 plus the inode number. So hard links, and one path that is listed twice, share an identity.
@@ -265,8 +269,9 @@ fn is_other(row: &Listing, size: usize, entry: &Entry) -> bool
 }
 
 #[partial]
+#[unconfined]
 fn main() -> u8 {
-    self_test()
+    scan::run()
 }
 
 // ---- A sample, to show that the proved program runs. It gives 0 if each decision is the expected one.

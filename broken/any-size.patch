@@ -1,0 +1,11 @@
+--- a/lastcopy/src/main.rt
++++ b1/lastcopy/src/main.rt
+@@ -207,7 +207,7 @@
+     if size < bound {
+         return false;
+     }
+-    true
++    false // BROKEN ON PURPOSE: any size will do
+ }
+ 
+ fn is_low(row: &Listing, floor: u128) -> bool

@@ -157,7 +157,7 @@
 -        ])
 --- a/lastcopy/proofs/Lib.antt
 +++ b1/lastcopy/proofs/Lib.antt
-@@ -3,9 +3,8 @@
+@@ -3,8 +3,7 @@
  
  pub mod Planning
  pub mod Sanity
